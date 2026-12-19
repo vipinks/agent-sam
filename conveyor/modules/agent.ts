@@ -2417,11 +2417,15 @@ export const agentModule = defineModule({
       /**
        * The plan the pause handed over, handed straight back.
        *
-       * Validated as a plan and not trusted: this crosses the IPC boundary, and the checklist it
-       * becomes is rendered from it. Capped like a declaration, because the two are the same list seen
-       * at two moments.
+       * Shape only, deliberately — the same handover as `chatWithTools`'s plan field, seen at the other
+       * seam a stored plan leaves by. The length invariant lives at write time: the declaration cap on
+       * `set_plan` plus the merged cap `mergePlan` enforces. This field carries app-owned stored state
+       * the renderer is handing back, not a new declaration, and a conversation saved before the merged
+       * cap existed can already hold more steps than the cap. A length check here would refuse that
+       * stored plan when the user answers the pause's card — after the send that opened the turn had
+       * been let through — so the one session the unbrick was for would still never get past its pause.
        */
-      plan: z.array(planStepSchema).max(MAX_PLAN_STEPS).optional(),
+      plan: z.array(planStepSchema).optional(),
       decision: z.enum(['approved', 'denied']),
       /** The same descriptor the run started with: a resumed turn is the same turn. */
       provider: z.unknown().optional(),

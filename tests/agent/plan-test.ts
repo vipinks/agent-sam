@@ -76,6 +76,34 @@ function proseFrames(text: string): string[] {
   return [JSON.stringify({ choices: [{ delta: { content: text } }] }), '[DONE]']
 }
 
+/**
+ * A `write_file` call, which is the one that needs consent: the run stops on it and hands the turn back.
+ *
+ * Sent whole in one delta rather than fragmented — the fragments are the plan suite's own subject
+ * above, and what this call is here to do is reach the gate so a pause exists to resume from.
+ */
+function writeCallFrames(callId: string, path: string): string[] {
+  return [
+    JSON.stringify({
+      choices: [
+        {
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: callId,
+                type: 'function',
+                function: { name: 'write_file', arguments: JSON.stringify({ path, content: 'x\n' }) },
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    '[DONE]',
+  ]
+}
+
 /** A provider that answers each request with the next scripted round. */
 function scriptedFetch(rounds: string[][], log: unknown[]): (url: string, init: RequestInit) => Promise<Response> {
   let call = 0
@@ -125,6 +153,21 @@ async function runLoop(
 async function chatWithToolsIssues(payload: unknown): Promise<readonly unknown[] | undefined> {
   const schema = agentModule.record.chatWithTools.input
   assert.ok(schema, 'the chatWithTools stream declares its input schema')
+  const result = await schema['~standard'].validate(payload)
+  return result.issues
+}
+
+/**
+ * Validate one resume payload against the input schema main registers for `resume`.
+ *
+ * Read off the module record for the same reason as the send's: a copy of the schema would be a test
+ * of the copy, and the boundary that refuses a paused session's answer to its card is the one conveyor
+ * runs before the handler. `undefined` means the schema accepted the payload; anything else is the
+ * issues it reported.
+ */
+async function resumeIssues(payload: unknown): Promise<readonly unknown[] | undefined> {
+  const schema = agentModule.record.resume.input
+  assert.ok(schema, 'the resume stream declares its input schema')
   const result = await schema['~standard'].validate(payload)
   return result.issues
 }
@@ -438,6 +481,82 @@ async function legacyOverCapPlanStillSends() {
   assert.equal(notice?.unfinishedSteps, 38, 'the run carries the stored plan whole, all 38 steps counted')
 }
 
+/**
+ * The same bricked session, paused at an approval decision, still answers its card and goes on.
+ *
+ * The send above closes the seam a fresh turn crosses; this is the other one the same stored plan
+ * meets. A gated call pauses the run with the plan in hand, the pane hands that plan straight back
+ * when the card is approved, and a length check on the resume's plan field refused the decision as
+ * INVALID_INPUT — so the conversation could be sent again and still never move past the card it was
+ * sitting on. The length invariant lives at write time, so this field is shape only as well.
+ */
+async function legacyOverCapPlanStillResumes() {
+  const legacy: PlanStep[] = Array.from({ length: 38 }, (_, i) => ({
+    id: `legacy-${i}`,
+    text: `Legacy step ${i}`,
+    status: 'pending' as const,
+  }))
+
+  // The pause: a gated write with the gate armed, carrying the stored 38-step plan the turn was handed.
+  const paused = await runLoop([writeCallFrames('w1', 'src/parser.ts')], {
+    plan: legacy,
+    messages: [{ role: 'user', content: 'continue' }],
+  })
+  const pause = paused.find((c) => c.type === 'awaiting_approval')
+  assert.ok(pause, 'the gated write pauses the turn for a decision')
+  assert.equal((pause?.plan as PlanStep[] | undefined)?.length, 38, 'the pause carries the stored plan whole')
+
+  // The payload the pane sends when that card is approved (chat-panel.tsx:2352): the pause's own
+  // messages, calls, steps, continuations and plan handed straight back with the decision. The provider
+  // descriptor and the combo id are the pane's undefined ones on a plain conversation, so they are absent.
+  const resumePayload = {
+    providerId: 'deepseek',
+    model: 'test-model',
+    messages: pause?.messages,
+    workspaceRoot: null,
+    autoApprove: false,
+    calls: pause?.calls,
+    steps: pause?.steps,
+    plan: pause?.plan,
+    continuations: pause?.continuations,
+    decision: 'approved' as const,
+  }
+  const issues = await resumeIssues(resumePayload)
+  assert.equal(
+    issues,
+    undefined,
+    `the resume carrying the stored plan passes the input schema: ${JSON.stringify(issues)}`
+  )
+
+  // And the resumed turn proceeds. The handler's own translation of this payload into a loop run sits
+  // at agent.ts:2436-2459; driven through `runAgentLoop` here because the handler resolves a real key
+  // and a real fetch, and what is being pinned is the boundary plus the run it hands the plan to.
+  const log: unknown[] = []
+  const resumed = await collect(
+    runAgentLoop({
+      providerId: 'deepseek',
+      apiKey: 'test-key',
+      model: 'test-model',
+      workspaceRoot: null,
+      messages: (pause?.messages ?? []) as never,
+      autoApprove: false,
+      signal: new AbortController().signal,
+      steps: pause?.steps as number,
+      continuations: pause?.continuations as number,
+      plan: pause?.plan as PlanStep[],
+      pending: { calls: pause?.calls as never, denied: false },
+      fetchImpl: scriptedFetch([proseFrames('Continuing.')], log) as never,
+    })
+  )
+  assert.ok(log.length >= 1, 'the provider was asked after the decision')
+  assert.ok(
+    resumed.some((c) => c.type === 'text_delta'),
+    'the reply streamed back rather than the decision stopping at the boundary'
+  )
+  const notice = resumed.find((c) => c.type === 'turn_end_notice')
+  assert.equal(notice?.unfinishedSteps, 38, 'the turn that ends is the paused one, still counting the 38 stored steps')
+}
+
 async function main() {
   const suites: Array<[string, () => Promise<void>]> = [
     ['a declared plan reaches the renderer ungated', declaredPlan],
@@ -447,6 +566,7 @@ async function main() {
     ['a plan beyond the cap is refused', planIsBounded],
     ['a declaration that would merge past the cap is refused with PLAN_TOO_LARGE', declarationsPastTheCapAreRefused],
     ['a stored legacy over-cap plan still passes the input schema and sends', legacyOverCapPlanStillSends],
+    ['a paused over-cap session still passes the resume schema and goes on', legacyOverCapPlanStillResumes],
   ]
 
   let failed = 0
