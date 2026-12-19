@@ -86,8 +86,11 @@ function toolCallFrames(callId: string, name: string, args: Record<string, unkno
   ]
 }
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 function proseFrames(text: string): string[] {
-  return [JSON.stringify({ choices: [{ delta: { content: text } }] }), '[DONE]']
+  return [JSON.stringify({ choices: [{ delta: { content: `${text}\n${CLOSING}` } }] }), '[DONE]']
 }
 
 async function collect(iter: AsyncIterable<unknown>): Promise<Array<Record<string, unknown>>> {

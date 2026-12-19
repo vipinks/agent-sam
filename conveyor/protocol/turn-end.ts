@@ -320,6 +320,52 @@ export function midWorkNotice(evidence: MidWorkEvidence): MidWorkNotice | null {
 }
 
 /**
+ * The line a reply carries to say it finished on purpose.
+ *
+ * The plan gate can only see work the model declared, so a turn that never declared a plan — or that
+ * closed its plan — had no way to say "this is the end" that the loop could read: a plain stop was a
+ * death to rescue when a plan was open, and silence when it was not. This sentinel is the one
+ * deliberate closing signal the protocol has. It is spelled exactly, matched whole after trimming as
+ * the last non-empty line of the assembled final message, and never as a substring: prose that
+ * mentions it mid-sentence is prose, not a close.
+ */
+export const TURN_COMPLETE_MARKER = '[[TURN-COMPLETE]]'
+
+/**
+ * Whether the assembled final reply carries the closing marker as its last non-empty line.
+ *
+ * Pure over the text the loop already holds — main is the side that assembled the stream, and the
+ * renderer never parses text: it trims the trailing marker line only when the ending's flag says so.
+ * Matching whole after trimming is the whole fence: a marker inside a sentence, a marker followed by
+ * more prose, or a marker that is not the last non-empty line is not a closing signal.
+ */
+export function hasClosingMarker(text: string): boolean {
+  const lines = text.split(/\r?\n/)
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim()
+    if (line === '') continue
+    return line === TURN_COMPLETE_MARKER
+  }
+  return false
+}
+
+/**
+ * The reply's text with its trailing closing-marker line removed, when it carries one.
+ *
+ * Called only where the marker is the closing signal the turn is ending on: main strips it from the
+ * text the assistant turn is recorded with (so the sentinel never re-enters the history sent back to
+ * the provider), and the renderer trims the trailing marker line only when the `closing` flag says
+ * the reply closed. A text with no trailing marker comes back byte for byte unchanged.
+ */
+export function stripClosingMarker(text: string): string {
+  if (!hasClosingMarker(text)) return text
+  const lines = text.split(/\r?\n/)
+  let index = lines.length - 1
+  while (index >= 0 && lines[index].trim() === '') index -= 1
+  return lines.slice(0, index).join('\n').replace(/\s+$/, '')
+}
+
+/**
  * How many times one turn may continue itself before the user is asked.
  *
  * A cap rather than a preference, and the number is the product decision: a turn that has stopped eight
@@ -333,6 +379,17 @@ export function midWorkNotice(evidence: MidWorkEvidence): MidWorkNotice | null {
  * the exact moment the loop had learned enough to help.
  */
 export const AUTO_CONTINUE_MAX = 8
+
+/**
+ * How many times the markerless tier may rescue one turn.
+ *
+ * One, and deliberately small: a plain stop with no closing marker is rescued once so a shape the
+ * plan gate cannot see does not die silently, and a second markerless stop is the evidence a nudge
+ * will not change the answer — that stop is the user's, and the handback notice says so. The tier
+ * spends the same counter the plan-open tier spends, so total spend never exceeds `AUTO_CONTINUE_MAX`
+ * and no new counter, pause-payload field or resume-schema field exists.
+ */
+export const MARKERLESS_MAX = 1
 
 /**
  * Whether a turn that is ending should be picked up again by the app rather than by the user.
@@ -361,13 +418,27 @@ export const AUTO_CONTINUE_MAX = 8
  * Written as a predicate over the reconciled plan, like every other rule here: the caller reconciles
  * once, and this decides on the same list the card would have counted.
  *
- * `empty_stop` needs no line of its own, and that is the point: the rule refuses one cause and otherwise
- * asks about the work, so a silent stop is continued exactly as a plain one is — same plan, same budget,
- * same answer. A cause added to the vocabulary joins on those terms by construction rather than by being
- * remembered here, which is why the test for it compares the two causes instead of listing today's
- * answers for each.
+ * Two tiers, one counter. An unfinished plan is the first witness that the turn stopped mid-task,
+ * and it keeps its cap of `AUTO_CONTINUE_MAX` exactly as it had — the closing marker does not
+ * override an open plan, so a model cannot buy an early exit by declaring completion with work
+ * still outstanding. With no work left the plan gate is blind, and the second tier is the plain
+ * stop's alone: a `model_stop` with a closed or absent plan gets no rescue when its reply ended with
+ * the closing marker (the last non-empty line, matched whole), and one rescue while the shared
+ * counter is below `MARKERLESS_MAX` when it did not. Every other cause keeps the answer it had on a
+ * closed plan — only the plain stop participates in the markerless tier — and the tier spends the
+ * same counter, so total spend never exceeds the plan-open bound.
+ *
+ * `empty_stop` needs no line of its own for the plan tier, and that is the point: an unfinished plan
+ * is continued exactly as a plain stop's is — same plan, same budget, same answer — which is why
+ * the test for it compares the two causes on every plan-open input. With no work left, a silent
+ * stop keeps its own `empty_stop` notice and is not part of the markerless tier.
  */
-export function shouldAutoContinue(cause: TurnEndCause, plan: readonly PlanStep[], usedBudget: number): boolean {
+export function shouldAutoContinue(
+  cause: TurnEndCause,
+  plan: readonly PlanStep[],
+  usedBudget: number,
+  closing = false
+): boolean {
   if (cause === 'stream_error') return false
   // A combo that exhausted every member is not a turn a nudge can help: the next request would walk
   // the same list and fail at the same members for the same reasons. The user is owed the list, and
@@ -378,8 +449,14 @@ export function shouldAutoContinue(cause: TurnEndCause, plan: readonly PlanStep[
   // of what it was told. It is the second cause with a line of its own — not because it is technically
   // unlike a stop, but because the rule's premise is "the ending nobody chose", and this one was chosen.
   if (cause === 'interrupted') return false
-  if (usedBudget >= AUTO_CONTINUE_MAX) return false
-  return unfinishedPlanSteps(plan) > 0
+  // First tier: work on the plan, rescued up to the same cap of eight, marker or no marker.
+  if (unfinishedPlanSteps(plan) > 0) return usedBudget < AUTO_CONTINUE_MAX
+  // Second tier: a closed or absent plan, and the plain stop alone. The marker is the closing
+  // signal and stops the turn cleanly; a plain stop without it is rescued once while the markerless
+  // budget is unspent. Every other cause on a closed plan stops on the terms it already had.
+  if (cause !== 'model_stop') return false
+  if (closing) return false
+  return usedBudget < MARKERLESS_MAX
 }
 
 /**
@@ -395,6 +472,57 @@ export function shouldAutoContinue(cause: TurnEndCause, plan: readonly PlanStep[
  */
 export function autoContinueNudge(unfinishedSteps: number): string {
   return `You stopped with ${unfinishedSteps} plan steps remaining; continue now from the first unfinished step without restating completed work`
+}
+
+/** What a plain stop with no closing signal owes the user once the markerless tier is spent. */
+export interface MarkerlessNotice {
+  cause: TurnEndCause
+  markerless: true
+  resumable: true
+}
+
+/** The evidence a markerless stop is judged against. */
+export interface MarkerlessEvidence {
+  cause: TurnEndCause
+  plan: readonly PlanStep[]
+  usedBudget: number
+  /** Whether the reply ended with the closing marker as its last non-empty line. */
+  closing: boolean
+  /** Whether the caller allows a nudge to answer this ending at all. */
+  continuable: boolean
+}
+
+/**
+ * The notice a markerless stop earns once its one rescue has been spent, or null otherwise.
+ *
+ * The honest handback for the shape the plan gate cannot see: a plain stop with no open plan and no
+ * closing marker. The loop rescues that shape once (`MARKERLESS_MAX`), and the stop past it is the
+ * one this notice is for — distinct from plan-unfinished and from the renderer's mid-work card, and
+ * resumable so the Continue click stays offered. It is deliberately not fenced by `spokeAfterLastTool`:
+ * that fence belongs to the renderer's mid-work rule and is exactly what made this death silent. A
+ * recorded ending wins there, so the two can never double-card. Only the plain stop takes the
+ * markerless tier, so only a plain stop can spend it; the other causes keep their own endings, the
+ * three refusals stay refused, and a caller that may not nudge at all (a denial) gets nothing.
+ */
+export function markerlessNotice(evidence: MarkerlessEvidence): MarkerlessNotice | null {
+  if (!evidence.continuable) return null
+  if (evidence.cause !== 'model_stop') return null
+  if (unfinishedPlanSteps(evidence.plan) !== 0) return null
+  if (evidence.closing) return null
+  if (evidence.usedBudget < MARKERLESS_MAX) return null
+
+  return { cause: evidence.cause, markerless: true, resumable: true }
+}
+
+/**
+ * What the app says to the model when it continues a markerless stop.
+ *
+ * The plan-open nudge names the steps remaining; this one has no plan to count and names the missing
+ * closing marker instead, so the model knows what the loop is waiting for. One line, like the other
+ * nudge, because it arrives at the provider as a user-role message.
+ */
+export function markerlessNudge(): string {
+  return `You stopped without the closing marker; continue now, and end your final message with the line ${TURN_COMPLETE_MARKER} only when the work is genuinely complete`
 }
 
 /**

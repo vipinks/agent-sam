@@ -50,6 +50,9 @@ import { AUTO_CONTINUE_MAX, autoContinueNudge } from '../../conveyor/protocol/tu
 
 const results: string[] = []
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 /** Build a Response whose body is the given SSE text, chunked however the caller likes. */
 function sseResponse(frames: string[], chunkSize = 64): Response {
   const payload = frames.map((f) => `data: ${f}\n\n`).join('')
@@ -274,7 +277,7 @@ async function aModelThatStopsThreeTimesMidPlanEndsOneTurn() {
         { id: 'read', text: 'Read the parser', status: 'done' },
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
       ]),
-      proseFrames('The table is updated.'),
+      proseFrames(`The table is updated.\n${CLOSING}`),
     ],
   })
 
@@ -462,7 +465,7 @@ async function aTruncatedTurnPicksItselfUpMidPlan() {
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
         { id: 'tests', text: 'Add tests for it', status: 'done' },
       ]),
-      proseFrames('The precedence table is updated.'),
+      proseFrames(`The precedence table is updated.\n${CLOSING}`),
     ],
   })
 
@@ -536,7 +539,7 @@ async function aCappedReplyCutInsideAToolCallPicksItselfUpMidPlan() {
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
         { id: 'tests', text: 'Add tests for it', status: 'done' },
       ]),
-      proseFrames('The precedence table is updated.'),
+      proseFrames(`The precedence table is updated.\n${CLOSING}`),
     ],
   })
 
@@ -732,7 +735,7 @@ async function theStepCeilingIsNudgedAndItsBudgetStartsOver() {
         { id: 'read', text: 'Read the parser', status: 'done' },
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
       ]),
-      proseFrames('The precedence table is updated.'),
+      proseFrames(`The precedence table is updated.\n${CLOSING}`),
     ],
   })
 
@@ -843,7 +846,7 @@ async function aSilentStopMidPlanIsNudgedLikeAnyOther() {
         { id: 'read', text: 'Read the parser', status: 'done' },
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
       ]),
-      proseFrames('The precedence table is updated.'),
+      proseFrames(`The precedence table is updated.\n${CLOSING}`),
     ],
   })
 

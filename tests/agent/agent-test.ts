@@ -42,6 +42,9 @@ import { assembleMemorySection } from '../../conveyor/protocol/memory'
 
 const results: string[] = []
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 /**
  * The agent's standing instruction as this machine's platform composes it.
  *
@@ -99,7 +102,7 @@ function twoRoundFetch(log: unknown[]): (url: string, init: RequestInit) => Prom
 
     return sseResponse([
       JSON.stringify({ choices: [{ delta: { content: 'The file says ' } }] }),
-      JSON.stringify({ choices: [{ delta: { content: 'hello.' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: `hello.\n${CLOSING}` } }] }),
       '[DONE]',
     ])
   }
@@ -153,7 +156,10 @@ function frameFetch(calls: Array<{ id: string; name: string; args: unknown }>, l
     log.push({ call, body: JSON.parse(String(init.body)) })
 
     if (call > 1) {
-      return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'All three done.' } }] }), '[DONE]'])
+      return sseResponse([
+        JSON.stringify({ choices: [{ delta: { content: `All three done.\n${CLOSING}` } }] }),
+        '[DONE]',
+      ])
     }
 
     return sseResponse([
@@ -1010,11 +1016,11 @@ async function resumeAfterDenial() {
   }
 }
 
-/** A provider that answers with prose only. */
+/** A provider that answers with prose only, closed with the Phase 50 sentinel on its last line. */
 function textOnlyFetch(text: string, log: unknown[]) {
   return async (_url: string, init: RequestInit) => {
     log.push({ body: JSON.parse(String(init.body)) })
-    return sseResponse([JSON.stringify({ choices: [{ delta: { content: text } }] }), '[DONE]'])
+    return sseResponse([JSON.stringify({ choices: [{ delta: { content: `${text}\n${CLOSING}` } }] }), '[DONE]'])
   }
 }
 
@@ -1223,7 +1229,7 @@ function toolDefinitionsAreWellFormed() {
 function oneRoundFetch(log: unknown[]): (url: string, init: RequestInit) => Promise<Response> {
   return async (_url: string, init: RequestInit) => {
     log.push({ body: JSON.parse(String(init.body)) })
-    return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Understood.' } }] }), '[DONE]'])
+    return sseResponse([JSON.stringify({ choices: [{ delta: { content: `Understood.\n${CLOSING}` } }] }), '[DONE]'])
   }
 }
 
@@ -1925,7 +1931,7 @@ function usageReportingFetch(log: unknown[]): (url: string, init: RequestInit) =
   return async (_url: string, init: RequestInit) => {
     log.push({ body: JSON.parse(String(init.body)) })
     return sseResponse([
-      JSON.stringify({ choices: [{ delta: { content: 'Done.' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: `Done.\n${CLOSING}` } }] }),
       JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
       JSON.stringify({
         choices: [],

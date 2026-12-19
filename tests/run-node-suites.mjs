@@ -37,6 +37,7 @@ const SUITES = [
   { name: 'agent plan', src: 'agent/plan-test.ts' },
   { name: 'web fetch (extractor, bounds, codes, loop, record)', src: 'agent/web-fetch-test.ts' },
   { name: 'turn end diagnosis', src: 'agent/turn-end-test.ts' },
+  { name: 'closing marker and two-tier rescue', src: 'agent/closing-marker-test.ts' },
   { name: 'plan-unfinished notice', src: 'agent/plan-unfinished-test.ts' },
   { name: 'plan inheritance and aborted endings', src: 'agent/plan-inherit-test.ts' },
   { name: 'bounded auto-continue', src: 'agent/auto-continue-test.ts' },

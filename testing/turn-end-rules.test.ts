@@ -3,13 +3,19 @@ import { reconcilePlanOnTurnEnd, type PlanStep } from '@/conveyor/protocol/plan'
 import {
   AUTO_CONTINUE_MAX,
   autoContinueNudge,
+  hasClosingMarker,
   isReplyCutShort,
   isResumable,
   isToolCallCut,
+  MARKERLESS_MAX,
+  markerlessNotice,
+  markerlessNudge,
   midWorkNotice,
   planUnfinishedNotice,
   RESUME_MESSAGE,
   shouldAutoContinue,
+  stripClosingMarker,
+  TURN_COMPLETE_MARKER,
   TURN_END_CAUSES,
   turnEndCause,
   type TurnEndCause,
@@ -273,8 +279,10 @@ describe('midWorkNotice (T-D2)', () => {
     for (const cause of ['truncated', 'stream_error', 'empty_stop', 'interrupted'] as const) {
       expect(midWorkNotice({ cause, steps: 10, sawSetPlan: false, plan: empty })).toBeNull()
     }
-    // And the generic notice never becomes a reason to spend a round-trip by itself.
-    expect(shouldAutoContinue('model_stop', empty, 0)).toBe(false)
+    // The generic card still never earns a round-trip of its own: the markerless tier rescues a
+    // planless plain stop exactly once (D2), and nothing the mid-work card says buys a second one.
+    expect(shouldAutoContinue('model_stop', empty, 0)).toBe(true)
+    expect(shouldAutoContinue('model_stop', empty, MARKERLESS_MAX)).toBe(false)
   })
 })
 
@@ -323,9 +331,17 @@ describe('shouldAutoContinue', () => {
     expect(shouldAutoContinue('interrupted', reconcilePlanOnTurnEnd([step('a', 'in_progress')]), 0)).toBe(false)
   })
 
-  it('says nothing for a finished plan, or for no plan at all', () => {
-    expect(shouldAutoContinue('model_stop', [step('a', 'done'), step('b', 'done')], 0)).toBe(false)
-    expect(shouldAutoContinue('model_stop', [], 0)).toBe(false)
+  it('rescues a markerless stop with no work left once, and stops cleanly when the marker is present', () => {
+    // D2's second tier: the plan gate cannot see this stop, so the markerless counter decides it. A
+    // closed or absent plan with no closing marker is rescued while the markerless budget is unspent,
+    // and a closing marker with no open steps stops cleanly without spending anything.
+    const closed = [step('a', 'done'), step('b', 'done')]
+    expect(shouldAutoContinue('model_stop', closed, 0)).toBe(true)
+    expect(shouldAutoContinue('model_stop', [], 0)).toBe(true)
+    expect(shouldAutoContinue('model_stop', closed, MARKERLESS_MAX)).toBe(false)
+    expect(shouldAutoContinue('model_stop', [], MARKERLESS_MAX)).toBe(false)
+    expect(shouldAutoContinue('model_stop', closed, 0, true)).toBe(false)
+    expect(shouldAutoContinue('model_stop', [], 0, true)).toBe(false)
   })
 
   it('spends a budget of eight continuations and then stops', () => {
@@ -340,21 +356,26 @@ describe('shouldAutoContinue', () => {
     }
   })
 
-  it('continues a silent stop that left work on the plan, on exactly a plain stop’s terms', () => {
-    // The two endings are the same ending with and without words, so the rule must not be able to tell
-    // them apart at any point: the same budget, the same work, the same answer for every input. The
-    // comparison rather than a table of expectations is the assertion — a table would pin today's answers
-    // and let the two causes drift apart later, which is the thing being prevented.
-    const plans = [
-      [],
-      [step('a', 'pending')],
-      [step('a', 'done'), step('b', 'done')],
-      reconcilePlanOnTurnEnd([step('a', 'in_progress')]),
-    ]
-    for (const plan of plans) {
+  it('continues a silent stop with work left on exactly a plain stop’s terms', () => {
+    // The two endings are the same ending with and without words while a plan is open, so the plan
+    // tier must not be able to tell them apart: the same budget, the same work, the same answer. The
+    // one place they now differ is the markerless tier, which D2 gives to the plain stop alone — a
+    // silent stop on a closed plan keeps its own empty-stop notice and is never rescued by it.
+    const planOpen = [[step('a', 'pending')], reconcilePlanOnTurnEnd([step('a', 'in_progress')])]
+    for (const plan of planOpen) {
       for (const used of [0, 1, AUTO_CONTINUE_MAX - 1, AUTO_CONTINUE_MAX, AUTO_CONTINUE_MAX + 1]) {
-        expect(shouldAutoContinue('empty_stop', plan, used)).toBe(shouldAutoContinue('model_stop', plan, used))
+        for (const closing of [false, true]) {
+          expect(shouldAutoContinue('empty_stop', plan, used, closing)).toBe(
+            shouldAutoContinue('model_stop', plan, used, closing)
+          )
+        }
       }
+    }
+    // Closed plans are the documented divergence: the plain stop's markerless tier is not the silent
+    // stop's, so an empty stop on a closed plan stops on the terms it already had.
+    for (const plan of [[], [step('a', 'done'), step('b', 'done')]]) {
+      expect(shouldAutoContinue('empty_stop', plan, 0)).toBe(false)
+      expect(shouldAutoContinue('model_stop', plan, 0)).toBe(true)
     }
     // And what that amounts to for the case that matters, said outright so the comparison above is anchored:
     // work left and budget to spend is continued, and a spent budget is not.
@@ -414,5 +435,179 @@ describe('RESUME_MESSAGE', () => {
     expect(RESUME_MESSAGE.trim()).toBe(RESUME_MESSAGE)
     expect(RESUME_MESSAGE).not.toContain('\n')
     expect(RESUME_MESSAGE.length).toBeGreaterThan(0)
+  })
+})
+
+/**
+ * D1 — the closing marker, as a pure predicate over the assembled final text.
+ *
+ * The sentinel is `[[TURN-COMPLETE]]` and it counts only as the last non-empty line, matched whole
+ * after trimming. Never a substring, and never a line the model wrote and then carried on past: a
+ * stray mention of the marker in prose is not a closing signal.
+ */
+describe('the closing marker (D1)', () => {
+  it('spells the sentinel exactly', () => {
+    expect(TURN_COMPLETE_MARKER).toBe('[[TURN-COMPLETE]]')
+  })
+
+  it('detects the sentinel as the last non-empty line, matched whole after trimming', () => {
+    expect(hasClosingMarker(TURN_COMPLETE_MARKER)).toBe(true)
+    expect(hasClosingMarker(`All done.\n${TURN_COMPLETE_MARKER}`)).toBe(true)
+    expect(hasClosingMarker(`All done.\n\n${TURN_COMPLETE_MARKER}\n\n`)).toBe(true)
+    expect(hasClosingMarker(`All done.\n  ${TURN_COMPLETE_MARKER}  `)).toBe(true)
+    expect(hasClosingMarker(`All done.\r\n${TURN_COMPLETE_MARKER}`)).toBe(true)
+  })
+
+  it('never matches the sentinel as a substring, or as a line that is not last', () => {
+    expect(hasClosingMarker('')).toBe(false)
+    expect(hasClosingMarker('   \n\t ')).toBe(false)
+    expect(hasClosingMarker(`All done. ${TURN_COMPLETE_MARKER}`)).toBe(false)
+    expect(hasClosingMarker(`All done.\n${TURN_COMPLETE_MARKER} done.`)).toBe(false)
+    expect(hasClosingMarker(`All done.\n${TURN_COMPLETE_MARKER} again\nMore prose.`)).toBe(false)
+    expect(hasClosingMarker(`${TURN_COMPLETE_MARKER}x`)).toBe(false)
+    expect(hasClosingMarker(`x${TURN_COMPLETE_MARKER}`)).toBe(false)
+    expect(hasClosingMarker(`All done.\n[[turn-complete]]`)).toBe(false)
+  })
+
+  it('strips only the trailing marker line, and leaves a reply without one byte for byte alone', () => {
+    expect(stripClosingMarker(`All done.\n${TURN_COMPLETE_MARKER}`)).toBe('All done.')
+    expect(stripClosingMarker(`All done.\n\n${TURN_COMPLETE_MARKER}\n`)).toBe('All done.')
+    expect(stripClosingMarker(TURN_COMPLETE_MARKER)).toBe('')
+    expect(stripClosingMarker(`Line one.\nLine two.\n${TURN_COMPLETE_MARKER}`)).toBe('Line one.\nLine two.')
+    const untouched = 'All done. [[TURN-COMPLETE]]\n\n  trailing  '
+    expect(stripClosingMarker(untouched)).toBe(untouched)
+  })
+
+  it('never leaves the sentinel behind in what is stripped', () => {
+    for (const text of [
+      `All done.\n${TURN_COMPLETE_MARKER}`,
+      `${TURN_COMPLETE_MARKER}\n`,
+      `a\n\n${TURN_COMPLETE_MARKER}\n\n`,
+    ]) {
+      expect(stripClosingMarker(text)).not.toContain(TURN_COMPLETE_MARKER)
+    }
+  })
+})
+
+/**
+ * D2 and D3 — the two-tier rescue and one counter.
+ *
+ * The plan-open tier keeps its cap of eight untouched. The markerless tier rescues a closed or absent
+ * plan stop while the single shared counter is below `MARKERLESS_MAX`, and only once. The marker
+ * never overrides an open plan: a model cannot buy an early exit by declaring completion while work
+ * is outstanding. The three cause refusals are unchanged, and `empty_stop` remains
+ * indistinguishable from a plain stop at every input.
+ */
+describe('the two-tier rescue (D2/D3)', () => {
+  const step = (id: string, status: PlanStep['status']): PlanStep => ({ id, text: id, status })
+  const open = [step('a', 'done'), step('b', 'pending')]
+  const closed = [step('a', 'done'), step('b', 'done')]
+
+  it('pins the two ceilings: eight for an open plan, one for the markerless tier', () => {
+    expect(AUTO_CONTINUE_MAX).toBe(8)
+    expect(MARKERLESS_MAX).toBe(1)
+  })
+
+  it('keeps the plan-open tier at eight for every continuable cause, with or without the marker', () => {
+    // R5 guard, and D3: the marker changes nothing while work is outstanding.
+    for (const cause of ['model_stop', 'truncated', 'empty_stop'] as const) {
+      for (const closing of [false, true]) {
+        for (let used = 0; used < AUTO_CONTINUE_MAX; used += 1) {
+          expect(shouldAutoContinue(cause, open, used, closing)).toBe(true)
+        }
+        for (const used of [AUTO_CONTINUE_MAX, AUTO_CONTINUE_MAX + 1]) {
+          expect(shouldAutoContinue(cause, open, used, closing)).toBe(false)
+        }
+      }
+    }
+  })
+
+  it('rescues a markerless closed or absent plan plain stop while the counter is below one, then stops', () => {
+    for (const plan of [closed, [] as PlanStep[]]) {
+      expect(shouldAutoContinue('model_stop', plan, 0)).toBe(true)
+      expect(shouldAutoContinue('model_stop', plan, MARKERLESS_MAX)).toBe(false)
+      expect(shouldAutoContinue('model_stop', plan, MARKERLESS_MAX + 1)).toBe(false)
+    }
+    // The markerless tier is the plain stop's alone: the other continuable causes keep the answer
+    // they already had on a closed or absent plan, their own notices intact.
+    for (const cause of ['empty_stop', 'truncated'] as const) {
+      for (const plan of [closed, [] as PlanStep[]]) {
+        expect(shouldAutoContinue(cause, plan, 0)).toBe(false)
+      }
+    }
+  })
+
+  it('stops cleanly on a closing marker with no open steps, and spends nothing', () => {
+    for (const plan of [closed, [] as PlanStep[]]) {
+      expect(shouldAutoContinue('model_stop', plan, 0, true)).toBe(false)
+      expect(shouldAutoContinue('empty_stop', plan, 0, true)).toBe(false)
+    }
+    expect(shouldAutoContinue('truncated', closed, 0, true)).toBe(false)
+  })
+
+  it('keeps the three cause refusals unchanged, with or without the marker and whatever the plan holds', () => {
+    // R6 guard: stream_error, combo_failed and interrupted each keep the line they already had.
+    for (const cause of ['stream_error', 'combo_failed', 'interrupted'] as const) {
+      for (const plan of [[], open, closed]) {
+        for (const closing of [false, true]) {
+          expect(shouldAutoContinue(cause, plan, 0, closing)).toBe(false)
+        }
+      }
+    }
+    // The fourth refusal is the denial's: `continuable: false` never reaches this rule, and it is
+    // pinned through the loop where a denial is produced.
+  })
+})
+
+/**
+ * D4 — the honest handback once the markerless tier is spent.
+ *
+ * A distinct notice from plan-unfinished and mid-work, resumable so the user keeps the Continue
+ * click. The rule is the complement of the tier: it asks for the ending the rescue would have picked
+ * up, with the markerless budget now spent.
+ */
+describe('markerlessNotice (D4)', () => {
+  const step = (id: string, status: PlanStep['status']): PlanStep => ({ id, text: id, status })
+  function evidence(overrides: Partial<Parameters<typeof markerlessNotice>[0]> = {}) {
+    return {
+      cause: 'model_stop' as TurnEndCause,
+      plan: [step('a', 'done')],
+      usedBudget: MARKERLESS_MAX,
+      closing: false,
+      continuable: true,
+      ...overrides,
+    }
+  }
+
+  it('emits the distinct, resumable handback once the markerless tier is spent', () => {
+    expect(markerlessNotice(evidence())).toEqual({ cause: 'model_stop', markerless: true, resumable: true })
+    expect(markerlessNotice(evidence({ plan: [] }))?.markerless).toBe(true)
+    expect(markerlessNotice(evidence({ usedBudget: MARKERLESS_MAX + 3 }))?.resumable).toBe(true)
+  })
+
+  it('says nothing while the tier is unspent, or when the reply closed, or work is left, or nothing may nudge', () => {
+    expect(markerlessNotice(evidence({ usedBudget: 0 }))).toBeNull()
+    expect(markerlessNotice(evidence({ closing: true }))).toBeNull()
+    expect(markerlessNotice(evidence({ plan: [step('a', 'pending')] }))).toBeNull()
+    expect(markerlessNotice(evidence({ continuable: false }))).toBeNull()
+  })
+
+  it('keeps the three cause refusals and the non-plain causes out of the markerless handback', () => {
+    for (const cause of ['stream_error', 'combo_failed', 'interrupted'] as const) {
+      expect(markerlessNotice(evidence({ cause }))).toBeNull()
+    }
+    // Only the plain stop takes the markerless tier, so only it can spend it and owe this handback;
+    // the silent stop and the cut-off reply keep their own cause notices.
+    for (const cause of ['empty_stop', 'truncated'] as const) {
+      expect(markerlessNotice(evidence({ cause }))).toBeNull()
+    }
+  })
+
+  it('worded as a single nudge line that names the sentinel the model omitted', () => {
+    expect(markerlessNudge()).toBe(
+      'You stopped without the closing marker; continue now, and end your final message with the line [[TURN-COMPLETE]] only when the work is genuinely complete'
+    )
+    expect(markerlessNudge()).not.toContain('\n')
+    expect(markerlessNudge()).toBe(markerlessNudge().trim())
   })
 })

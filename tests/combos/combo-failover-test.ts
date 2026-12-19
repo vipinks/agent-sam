@@ -59,10 +59,13 @@ function installRegistry(headEnabled: string[] = ['head-model']): void {
   )
 }
 
-/** A 200 SSE reply with one piece of prose. */
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
+/** A 200 SSE reply with one piece of prose, closed with the sentinel on its own last line. */
 function sseResponse(text: string): Response {
   const frames = [
-    JSON.stringify({ choices: [{ delta: { content: text } }] }),
+    JSON.stringify({ choices: [{ delta: { content: `${text}\n${CLOSING}` } }] }),
     JSON.stringify({ choices: [{ finish_reason: 'stop' }] }),
     '[DONE]',
   ]
@@ -126,7 +129,9 @@ async function theHeadIsRateLimitedAndTheSecondAnswers(): Promise<void> {
     { kind: 'failed', providerId: 'head', modelId: 'head-model', code: 'RATE_LIMITED' },
   ])
   const text = chunks.filter((chunk) => chunk.type === 'text_delta').map((chunk) => chunk.text)
-  assert.equal(text.join(''), 'Answered by the backup.')
+  // The live stream carries the sentinel until the renderer's flag-driven trim at `turn_end` — the
+  // accepted cosmetic residual D1 names; the recorded text has the marker line stripped by main.
+  assert.equal(text.join(''), `Answered by the backup.\n${CLOSING}`)
   results.push('429 on the head: the second member answers, the notice names both')
 }
 

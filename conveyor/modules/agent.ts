@@ -50,11 +50,16 @@ import { EMPTY_ASSISTANT_MARKER, sanitizeOutboundHistory } from '../protocol/his
 import {
   AUTO_CONTINUE_MAX,
   autoContinueNudge,
+  hasClosingMarker,
   isReplyCutShort,
   isResumable,
   isToolCallCut,
+  MARKERLESS_MAX,
+  markerlessNudge,
+  markerlessNotice,
   planUnfinishedNotice,
   shouldAutoContinue,
+  stripClosingMarker,
   turnEndCause,
   unfinishedPlanSteps,
   type TurnEndCause,
@@ -830,8 +835,13 @@ export type AgentChunk =
    * because one of the endings that went wrong is only distinguishable from it by the reply's own text.
    * Nothing is recorded from this chunk: the ordinary ending needs no memory, and the endings that do
    * are carried by the notice below.
+   *
+   * `closing` is the closing-marker flag, set only when the final assistant message ended with the
+   * sentinel as its last non-empty line. The renderer never parses text: it trims the trailing marker
+   * line from the turn it recorded only when this flag says so, and the flag itself is not stored —
+   * the trimmed content is what the transcript keeps.
    */
-  | { type: 'turn_end'; cause: TurnEndCause }
+  | { type: 'turn_end'; cause: TurnEndCause; closing?: boolean }
   /**
    * A turn that died: the provider cut the reply off, or the reply stopped arriving.
    *
@@ -860,6 +870,13 @@ export type AgentChunk =
       resumable: boolean
       unfinishedSteps?: number
       midWork?: boolean
+      /**
+       * The markerless handback: a plain stop with no open plan and no closing marker, reached after
+       * the markerless tier's one rescue was spent. Distinct from a plan count and from the renderer's
+       * `midWork` card, resumable true. Emitted by the loop regardless of whether the reply wrote after
+       * its last tool; the recorded ending wins in the reducer, so the mid-work card cannot stack on it.
+       */
+      markerless?: boolean
       /**
        * What a combo walk did, when this turn ran through one.
        *
@@ -1152,6 +1169,14 @@ async function* finishTurn(
    */
   continuable: boolean,
   /**
+   * Whether the final assistant message carried the closing marker as its last non-empty line.
+   *
+   * Detected by the loop from the text it assembled (the renderer never parses text). Passed in so
+   * this one place can decide with the same budget whether the ending is the markerless tier's to
+   * rescue or the turn's to end, and can carry the flag onto `turn_end` for the renderer's trim.
+   */
+  closing: boolean,
+  /**
    * What a combo walk did, when this turn ran through one.
    *
    * Passed by the loop rather than read here: the walk is the loop's, and this function's job is to
@@ -1162,22 +1187,37 @@ async function* finishTurn(
   combo?: ComboReport
 ): AsyncGenerator<AgentChunk, TurnEnding, undefined> {
   const reconciled = reconcilePlanOnTurnEnd(plan)
+  const unfinishedSteps = unfinishedPlanSteps(reconciled)
 
-  if (continuable && shouldAutoContinue(cause, reconciled, usedBudget)) {
+  if (continuable && shouldAutoContinue(cause, reconciled, usedBudget, closing)) {
+    // Which tier answered decides both what the mark says and what the model is asked: an open plan
+    // keeps its budget of eight and the nudge that names the steps; a markerless stop with no work
+    // left spends the one markerless continuation and is asked for the closing marker instead.
+    const markerless = unfinishedSteps === 0
     // The cause travels with the count, because the user is owed the reason the machine kept going: a
     // turn picked up after the provider ran out of room is a different event from one picked up after
     // the model stopped, and only the second is something the user can do anything about.
-    yield { type: 'auto_continue', count: usedBudget + 1, max: AUTO_CONTINUE_MAX, cause }
-    return autoContinueNudge(unfinishedPlanSteps(reconciled))
+    yield {
+      type: 'auto_continue',
+      count: usedBudget + 1,
+      max: markerless ? MARKERLESS_MAX : AUTO_CONTINUE_MAX,
+      cause,
+    }
+    return markerless ? markerlessNudge() : autoContinueNudge(unfinishedSteps)
   }
 
-  yield { type: 'turn_end', cause }
+  yield { type: 'turn_end', cause, ...(closing ? { closing: true } : {}) }
 
   // Two ways a turn earns something said about it, merged into one card: the reply that stopped
   // arriving, and the work that is not done. A turn can be both, and a user reading one of them still
-  // needs the other, so they travel in the same chunk rather than as two rows.
+  // needs the other, so they travel in the same chunk rather than as two rows. The markerless
+  // handback is the third: a plain stop whose one rescue has been spent and that still did not close.
+  // It is decided here rather than by the renderer's mid-work rule, and never fenced by the reply's
+  // closing text — that fence is what made this shape silent; the recorded ending wins over the
+  // mid-work card in the reducer, so the two cannot double-card.
   const unfinished = planUnfinishedNotice(reconciled, cause)
   const comboBlock = combo && (combo.attempts.length > 0 || cause === 'combo_failed') ? combo : undefined
+  const markerless = markerlessNotice({ cause, plan: reconciled, usedBudget, closing, continuable })
   if (unfinished) {
     yield {
       type: 'turn_end_notice',
@@ -1186,14 +1226,16 @@ async function* finishTurn(
       unfinishedSteps: unfinished.unfinishedSteps,
       ...(comboBlock ? { combo: comboBlock } : {}),
     }
-  } else if (cause !== 'model_stop') {
-    // The reply's own ending, when there is no plan to speak for. An ordinary ending with a finished
-    // plan is still the one ending that says nothing: the card exists for the turns that need
-    // explaining, and a row under every answer is how it stops being read.
+  } else if (cause !== 'model_stop' || markerless) {
+    // The reply's own ending, when there is no plan to speak for, or the markerless handback when a
+    // plain stop spent its one rescue without closing. An ordinary ending with a finished plan and a
+    // closing marker is still the one ending that says nothing: the card exists for the turns that
+    // need explaining, and a row under every answer is how it stops being read.
     yield {
       type: 'turn_end_notice',
       cause,
-      resumable: isResumable(cause),
+      resumable: markerless ? true : isResumable(cause),
+      ...(markerless ? { markerless: true } : {}),
       ...(comboBlock ? { combo: comboBlock } : {}),
     }
   } else if (comboBlock) {
@@ -1847,7 +1889,9 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
     if (opts.pending.denied) {
       // The budget is passed through as the counter stands and the ending still cannot spend it: a
       // denial is the user's own decision, and the app does not answer it by asking the model again.
-      yield* finishTurn(plan, 'model_stop', steps, null, continuations, false)
+      // There is no final assistant message here, so nothing was closed: `closing` is false, and the
+      // continuable flag is the fourth refusal the markerless tier also respects.
+      yield* finishTurn(plan, 'model_stop', steps, null, continuations, false, false)
       return
     }
 
@@ -1877,6 +1921,7 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
         'max_steps',
         continuations,
         true,
+        false,
         comboReport ?? undefined
       )
       if (nudge === null) return
@@ -2029,7 +2074,7 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
           // silent stop this phase exists to remove. It is ended on the way out instead, under the cause
           // that names what happened, and it is not continuable: a cancelled run is a decision.
           if (opts.signal.aborted) {
-            yield* finishTurn(plan, 'interrupted', steps, null, continuations, false, comboReport ?? undefined)
+            yield* finishTurn(plan, 'interrupted', steps, null, continuations, false, false, comboReport ?? undefined)
             return
           }
 
@@ -2058,7 +2103,7 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
         replied = true
       } catch (err) {
         if (opts.signal.aborted) {
-          yield* finishTurn(plan, 'interrupted', steps, null, continuations, false, comboReport ?? undefined)
+          yield* finishTurn(plan, 'interrupted', steps, null, continuations, false, false, comboReport ?? undefined)
           return
         }
         if (!(err instanceof ConveyorError)) throw err
@@ -2107,7 +2152,7 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
     // what each one said, rather than throwing a single provider's failure as if it were the whole
     // story. `shouldAutoContinue` refuses this cause, so no nudge follows it.
     if (comboReport && served === null) {
-      yield* finishTurn(plan, 'combo_failed', steps, null, continuations, false, comboReport)
+      yield* finishTurn(plan, 'combo_failed', steps, null, continuations, false, false, comboReport)
       return
     }
 
@@ -2118,6 +2163,14 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
     if (reportedUsage) yield { type: 'usage', ...reportedUsage }
 
     const assistantText = text.join('')
+
+    // The closing signal, read off the assembled reply by the one pure predicate (D1). Main is the
+    // side holding the text the stream built; the renderer never parses it — it trims the trailing
+    // marker line only when the flag this detection carries reaches it on `turn_end`. The recorded
+    // text has the sentinel line stripped so it never re-enters the history sent back to the provider;
+    // a reply without the marker is recorded exactly as it was assembled.
+    const closing = hasClosingMarker(assistantText)
+    const recordedText = closing ? stripClosingMarker(assistantText) : assistantText
 
     // The frame as the provider sent it, parsed once: the diagnosis below reads how many calls the reply
     // asked for, and the walk below runs them. Parsed here rather than inside the diagnosis so the two
@@ -2182,10 +2235,15 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
     // The ending's own announcement is untouched by this and is not a substitute for it: a turn that
     // dies still yields its notice, and a notice is a chunk the user reads rather than something the
     // model is told the assistant said.
-    if (assistantText !== '' || calls.length > 0) {
+    //
+    // The text recorded is the stripped one: a closing marker is protocol between the loop and the
+    // reply, not something the model said to itself, so it never travels back on the next request. The
+    // condition reads the recorded text for the same reason — a reply that was only the sentinel has
+    // nothing to record, and writing an empty assistant message is the defect the rule above prevents.
+    if (recordedText !== '' || calls.length > 0) {
       history.push({
         role: 'assistant',
-        content: assistantText,
+        content: recordedText,
         ...(calls.length ? { tool_calls: calls } : {}),
       })
     } else if (history.at(-1)?.role === 'user') {
@@ -2211,6 +2269,7 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
         null,
         continuations,
         calls.length === 0,
+        closing,
         comboReport ?? undefined
       )
       if (nudge === null) return
@@ -2225,14 +2284,27 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
     }
 
     // No tools asked for: this is the model's answer, and the loop is finished — unless the answer left
-    // work on the plan, in which case this ending does not end the turn. `finishTurn` is the judge of
-    // that, because it is the one place holding the reconciled plan and the budget; all this side does
-    // is take the nudge it hands back and put it on the wire. The nudge goes out as a user-role message
-    // — the only role the provider has for the operator speaking — and is sent to the provider and
-    // nowhere else: no chunk carries it, so the pane never renders it as something the user typed, and
-    // the transcript of this conversation gains no turn from it.
+    // work on the plan, or stopped with no closing marker and the markerless tier still has its one
+    // rescue to spend. `finishTurn` is the judge of both, because it is the one place holding the
+    // reconciled plan, the budget and the closing flag; all this side does is take the nudge it hands
+    // back and put it on the wire. The nudge goes out as a user-role message — the only role the
+    // provider has for the operator speaking — and is sent to the provider and nowhere else: no chunk
+    // carries it, so the pane never renders it as something the user typed, and the transcript of this
+    // conversation gains no turn from it.
     if (calls.length === 0) {
-      const nudge = yield* finishTurn(plan, cause, steps, 'complete', continuations, true, comboReport ?? undefined)
+      // The closing flag rides through `finishTurn` onto `turn_end`, and decides together with the
+      // plan which tier answers: an open plan is still rescued to eight regardless of the marker, a
+      // closed plan with the marker stops cleanly, and a closed plan without it is rescued once.
+      const nudge = yield* finishTurn(
+        plan,
+        cause,
+        steps,
+        'complete',
+        continuations,
+        true,
+        closing,
+        comboReport ?? undefined
+      )
       if (nudge === null) return
 
       // The step budget starts over with the segment, as it does at the ceiling and at a dead reply: the
@@ -2256,7 +2328,7 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
     // reaching it, which is what keeps a decision card from being carded as an ending.
     const walked = yield* walkFrame(calls, 0)
     if (walked === 'aborted') {
-      yield* finishTurn(plan, 'interrupted', steps, null, continuations, false, comboReport ?? undefined)
+      yield* finishTurn(plan, 'interrupted', steps, null, continuations, false, false, comboReport ?? undefined)
       return
     }
     if (walked !== 'settled') return

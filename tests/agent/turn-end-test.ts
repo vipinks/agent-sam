@@ -383,8 +383,11 @@ async function refusedRequestsStillThrow() {
   results.push('a refused request still throws rather than ending a turn')
 }
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 async function aCleanStopSaysSoAndShowsNothing() {
-  const chunks = await runLoop([proseFrames('The parser is fine.', 'stop')])
+  const chunks = await runLoop([proseFrames(`The parser is fine.\n${CLOSING}`, 'stop')])
 
   assert.deepEqual(
     chunks.map((c) => c.type),
@@ -468,16 +471,19 @@ async function aReplyThatOnlyAsksForToolsIsNotASilentOne() {
 }
 
 async function aPlanlessStopThatAnsweredSaysNothing() {
-  // Three tool steps and then a closing answer: the turn ended on prose written after its last tool
-  // result, which is an answer rather than a stop mid-work. Main used to card this shape on the tool
-  // count alone; the fence is the closing text, so the ending is silent — no notice chunk, and nothing
-  // stored on the turn for a reopened conversation to draw.
+  // Three tool steps and then a closing answer carrying the closing marker: the turn ended on prose
+  // written after its last tool result, and the sentinel's last non-empty line is the protocol's own
+  // record that the model meant to stop there. Main used to card this shape on the tool count alone;
+  // the fence is the closing text, and the marker is what makes the finish clean — no notice chunk,
+  // and nothing stored on the turn for a reopened conversation to draw. (Without the marker this is
+  // now the markerless tier's shape: one rescue and then the handback notice, pinned in
+  // `tests/agent/closing-marker-test.ts` R1/R2.)
   const calls = Array.from({ length: 3 }, (_, index) => ({
     id: `read_${index}`,
     name: 'read_file',
     args: { path: `file-${index}.txt` },
   }))
-  const chunks = await runLoop([batchToolFrames(calls), proseFrames('I looked at the files.', 'stop')])
+  const chunks = await runLoop([batchToolFrames(calls), proseFrames(`I looked at the files.\n${CLOSING}`, 'stop')])
 
   assert.deepEqual(
     chunks.map((c) => c.type),

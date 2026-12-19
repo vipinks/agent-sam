@@ -26,6 +26,9 @@ import { AUTO_CONTINUE_MAX, planUnfinishedNotice, unfinishedPlanSteps } from '..
 
 const results: string[] = []
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 /** Build a Response whose body is the given SSE text, chunked however the caller likes. */
 function sseResponse(frames: string[], chunkSize = 64): Response {
   const payload = frames.map((f) => `data: ${f}\n\n`).join('')
@@ -310,7 +313,7 @@ async function completedPlanStaysInTheRecord() {
     { id: 'tests', text: 'Add tests for it', status: 'done' },
   ]
 
-  const chunks = await runLoop([planCallFrames('call_1', finished), proseFrames('Both done.')])
+  const chunks = await runLoop([planCallFrames('call_1', finished), proseFrames(`Both done.\n${CLOSING}`)])
   const snapshot = record(chunks)
 
   assert.deepEqual(snapshot.turns[0].plan, finished, 'a finished plan is still written to the transcript')
@@ -328,7 +331,7 @@ async function completedPlanStaysInTheRecord() {
 async function planStaysAbsent() {
   // An empty list is not an empty checklist: a plan with nothing in it is no plan, and a chunk
   // announcing one would put a box on screen with nothing to read.
-  const chunks = await runLoop([planCallFrames('call_1', []), proseFrames('Nothing to plan.')])
+  const chunks = await runLoop([planCallFrames('call_1', []), proseFrames(`Nothing to plan.\n${CLOSING}`)])
   assert.ok(!chunks.some((c) => c.type === 'plan'), 'an empty declaration yields no plan chunk')
   assert.equal(record(chunks).turns[0].plan, undefined, 'an empty plan is stored as no plan at all')
 
@@ -762,8 +765,10 @@ async function allDoneLegacyPlanLeavesNothingOpen() {
   const first: PlanStep[] = legacy.slice(0, MAX_PLAN_STEPS).map((step) => ({ ...step, status: 'done' as const }))
   const rest: PlanStep[] = legacy.slice(MAX_PLAN_STEPS).map((step) => ({ ...step, status: 'done' as const }))
 
+  // The closing marker is what makes the planless/closed-plan stop a clean finish rather than the
+  // markerless tier's shape (Phase 50, D1/D2): with it, nothing is rescued, noticed or carded.
   const chunks = await runLoop(
-    [planCallFrames('call_1', first), planCallFrames('call_2', rest), proseFrames('All done.')],
+    [planCallFrames('call_1', first), planCallFrames('call_2', rest), proseFrames(`All done.\n${CLOSING}`)],
     { plan: legacy, messages: [{ role: 'user', content: 'continue' }] }
   )
 

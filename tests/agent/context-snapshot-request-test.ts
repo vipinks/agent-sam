@@ -33,6 +33,9 @@ function makeWorkspace(instructions?: string): string {
 const SESSION = '11111111-2222-4333-8444-777777777777'
 const INSTRUCTIONS = 'Prefer small commits, and run the narrow suite before the full one.'
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 /** A provider that answers in prose, which is one round-trip and no tool call. */
 function proseFetch(log: Array<Record<string, unknown>>): (url: string, init: RequestInit) => Promise<Response> {
   return async (_url, init) => {
@@ -40,7 +43,9 @@ function proseFetch(log: Array<Record<string, unknown>>): (url: string, init: Re
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(
-          new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Measured.' } }] })}\n\n`)
+          new TextEncoder().encode(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: `Measured.\n${CLOSING}` } }] })}\n\n`
+          )
         )
         controller.close()
       },

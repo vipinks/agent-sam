@@ -175,6 +175,9 @@ function systems(sent: Array<{ messages: Array<{ role: string; content: string }
 
 const DISCIPLINE = 'set_plan immediately when a step transitions to done or interrupted'
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 // ---------------------------------------------------------------- the ordinary ending
 
 async function aCleanStopMidPlanAnnouncesItself() {
@@ -225,12 +228,13 @@ async function aFinishedPlanEndsInSilence() {
         { id: 'read', text: 'Read the parser', status: 'done' },
         { id: 'edit', text: 'Change the table', status: 'done' },
       ]),
-      proseFrames('Both steps are done.'),
+      proseFrames(`Both steps are done.\n${CLOSING}`),
     ],
   })
 
   // A plan with nothing left on it is a turn that did its work, and a card under it would be the
-  // noise that makes the real one invisible.
+  // noise that makes the real one invisible. The closing marker is what tells the loop this plain
+  // stop is the end rather than the markerless tier's shape.
   assert.equal(
     chunks.some((chunk) => chunk.type === 'turn_end_notice'),
     false,
@@ -350,7 +354,7 @@ async function aPauseCarriesThePlanBackToTheResumedRun() {
 // ---------------------------------------------------------------- the injection
 
 async function theInjectionCarriesTheDisciplineOnceAndOnlyWhenItIsAbsent() {
-  const fresh = await runLoop({ rounds: [proseFrames('Nothing to do.')] })
+  const fresh = await runLoop({ rounds: [proseFrames(`Nothing to do.\n${CLOSING}`)] })
   const firstSystem = systems(fresh.sent)
   assert.equal(
     firstSystem.filter((content) => content.includes(DISCIPLINE)).length,
@@ -364,7 +368,7 @@ async function theInjectionCarriesTheDisciplineOnceAndOnlyWhenItIsAbsent() {
   // the shell line is the only part that differs, and a mismatch there would be the test's mistake
   // rather than the rule's.
   const carried = await runLoop({
-    rounds: [proseFrames('Nothing more to do.')],
+    rounds: [proseFrames(`Nothing more to do.\n${CLOSING}`)],
     messages: [
       { role: 'system', content: agentSystemPrompt(process.platform) },
       { role: 'user', content: 'refactor the parser' },

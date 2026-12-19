@@ -222,6 +222,10 @@ const turnBaseSchema = z.object({
    * ending rather than a short answer. It is a boolean rather than a count, because the transcript
    * already carries the tools and the card says only that the stop happened mid-work.
    *
+   * `markerless` is the handback for a plain stop with no closing signal after the markerless tier's
+   * one rescue was spent: a boolean like `midWork`, stored so a reopened conversation still says the
+   * turn stopped without closing rather than falling back to the ordinary ending that says nothing.
+   *
    * Optional, and none of these flags bumped the version for the same reason the plan and the
    * instructions record did not: a file written before this existed simply has no key, and an absent
    * optional key is stripped rather than defaulted, so old files stay valid reads.
@@ -233,6 +237,7 @@ const turnBaseSchema = z.object({
       /** Positive by construction: a notice saying zero steps remain is the absent key. */
       unfinishedSteps: z.number().int().positive().optional(),
       midWork: z.boolean().optional(),
+      markerless: z.boolean().optional(),
       /**
        * The engine failure this notice ended: the exit code (or spawn code word) and the bounded tail.
        * Stored for the same reason the cause is — a reopened conversation still says which code killed

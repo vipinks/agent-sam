@@ -21,6 +21,9 @@ import { toHistory, type AgentTurn } from '../../app/components/workbench/agent-
 
 const results: string[] = []
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 // ---------------------------------------------------------------- the harness
 
 /** Build a Response whose body is the given SSE text, chunked however the caller likes. */
@@ -269,7 +272,7 @@ async function theStoredShapeIsNotSentAgain() {
     'the stored transcript has two empty assistant turns and the read site passes both through'
   )
 
-  const { sent } = await runLoop({ rounds: [proseFrames('Still here.')], messages: messages as never })
+  const { sent } = await runLoop({ rounds: [proseFrames(`Still here.\n${CLOSING}`)], messages: messages as never })
 
   assert.equal(sent.length, 1, 'one round-trip was needed')
   assertRequestIsLegal(sent[0], 'a continue of the stored shape')
@@ -316,7 +319,7 @@ async function aCutReplyLeavesNothingEmptyOnTheWire() {
         { id: 'read', text: 'Read the parser', status: 'done' },
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
       ]),
-      proseFrames('The table is rewritten.'),
+      proseFrames(`The table is rewritten.\n${CLOSING}`),
     ],
   })
 
@@ -344,7 +347,7 @@ async function aSilentStopLeavesNothingEmptyOnTheWire() {
         { id: 'read', text: 'Read the parser', status: 'done' },
         { id: 'edit', text: 'Change the precedence table', status: 'done' },
       ]),
-      proseFrames('Both steps are done.'),
+      proseFrames(`Both steps are done.\n${CLOSING}`),
     ],
   })
 

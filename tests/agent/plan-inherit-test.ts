@@ -37,6 +37,9 @@ import { reconcilePlanOnTurnEnd, type PlanStep } from '../../conveyor/protocol/p
 
 const results: string[] = []
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 /** Build a Response whose body is the given SSE text, chunked however the caller likes. */
 function sseResponse(frames: string[], chunkSize = 64): Response {
   const payload = frames.map((f) => `data: ${f}\n\n`).join('')
@@ -276,24 +279,27 @@ async function aPlanlessModelStopThatAnsweredSaysNothing() {
       args: { path: `file-${index}.txt` },
     }))
 
-  // Three tool results and then a closing answer: the shape the old pin read as a mid-work stop because
-  // it counted the tools and never looked at what the reply said last. The fence is that closing text,
-  // so this turn ended on an answer and is owed no notice — not the mid-work card, and no Continue.
+  // Three tool results and then a closing answer carrying the closing marker: the shape the old pin
+  // read as a mid-work stop because it counted the tools and never looked at what the reply said last.
+  // The fence is that closing text, and the marker is what tells the loop the finish is deliberate (a
+  // plain stop without it is the markerless tier's shape — one rescue, then the handback notice, as
+  // `tests/agent/closing-marker-test.ts` pins). This turn ended on a closing answer and is owed no
+  // notice — not the mid-work card, and no Continue.
   const three = await runLoop({
-    rounds: [toolFrames(calls(3)), proseFrames('I looked at the files.')],
+    rounds: [toolFrames(calls(3)), proseFrames(`I looked at the files.\n${CLOSING}`)],
   })
-  assert.equal(notice(three.chunks), undefined, 'a planless stop that ends in prose earns no notice')
+  assert.equal(notice(three.chunks), undefined, 'a planless stop that ends in a closing answer earns no notice')
   assert.equal(
     three.chunks.some((chunk) => chunk.type === 'auto_continue'),
     false,
     'and the app never auto-continues it'
   )
 
-  // The steps floor is unchanged and now sits beside the text fence: two steps that end in prose are an
-  // ordinary short answer either way.
-  const two = await runLoop({ rounds: [toolFrames(calls(2)), proseFrames('I looked at the files.')] })
+  // The steps floor is unchanged and now sits beside the text fence: two steps that end in a closing
+  // answer are an ordinary short answer either way.
+  const two = await runLoop({ rounds: [toolFrames(calls(2)), proseFrames(`I looked at the files.\n${CLOSING}`)] })
   assert.equal(notice(two.chunks), undefined, 'two steps stay silent')
-  results.push('a planless model stop that ends in an answer says nothing, at three steps as at two')
+  results.push('a planless model stop that ends in a closing answer says nothing, at three steps as at two')
 }
 
 // ---------------------------------------------------------------- the planless stop

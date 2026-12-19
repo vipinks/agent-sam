@@ -73,11 +73,14 @@ function sseResponse(frames: string[]): Response {
   return { ok: true, status: 200, body, text: async () => '' } as unknown as Response
 }
 
+/** The closing marker every clean finish carries (Phase 50, D1): a plain stop without it is rescued. */
+const CLOSING = '[[TURN-COMPLETE]]'
+
 /** The prose ending, which is how a round-trip that asks for nothing finishes a turn. */
 function proseFetch(log: Array<Record<string, unknown>>): (url: string, init: RequestInit) => Promise<Response> {
   return async (_url, init) => {
     log.push(JSON.parse(String(init.body)) as Record<string, unknown>)
-    return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Seen.' } }] }), '[DONE]'])
+    return sseResponse([JSON.stringify({ choices: [{ delta: { content: `Seen.\n${CLOSING}` } }] }), '[DONE]'])
   }
 }
 
@@ -115,7 +118,7 @@ function toolThenProseFetch(
         '[DONE]',
       ])
     }
-    return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Read.' } }] }), '[DONE]'])
+    return sseResponse([JSON.stringify({ choices: [{ delta: { content: `Read.\n${CLOSING}` } }] }), '[DONE]'])
   }
 }
 
