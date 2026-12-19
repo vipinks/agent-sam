@@ -248,12 +248,13 @@ async function r4MarkerWithOpenStepsIsStillRescued() {
   )
 
   // Main strips the sentinel from the assistant message it records and sends back.
-  const assistant = sent[2].messages.filter((m) => m.role === 'assistant').at(-1)
+  const assistantMessages = sent[2].messages.filter((m) => m.role === 'assistant')
+  const assistant = assistantMessages.at(-1)
   assert.equal(assistant?.content, 'I believe I am done.', 'the premature sentinel never enters recorded history')
   assert.equal(
-    sent[2].messages.some((m) => m.content.includes(MARKER)),
+    assistantMessages.some((m) => m.content.includes(MARKER)),
     false,
-    'and no message sent back to the provider carries it'
+    'and no assistant message sent back to the provider carries it (the standing prompt spells it by design)'
   )
 
   // Once the plan is closed and the reply carries the marker, the turn ends cleanly.
