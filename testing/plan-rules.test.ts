@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { mergePlan, normalizePlan, reconcilePlanOnTurnEnd, type PlanStep } from '@/conveyor/protocol/plan'
+import {
+  MAX_PLAN_STEPS,
+  mergePlan,
+  normalizePlan,
+  reconcilePlanOnTurnEnd,
+  type PlanStep,
+} from '@/conveyor/protocol/plan'
 
 /**
  * The plan's rules, as rules rather than as wiring.
@@ -14,42 +20,64 @@ function step(id: string, status: PlanStep['status'], text = id): PlanStep {
   return { id, text, status }
 }
 
+/** The merged plan, failing the test rather than returning a refusal the caller forgot to read. */
+function merged(current: readonly PlanStep[], update: readonly PlanStep[]): PlanStep[] {
+  const result = mergePlan(current, update)
+  if (!result.ok) throw new Error(`merge refused at ${result.count} steps`)
+  return result.plan
+}
+
 describe('mergePlan', () => {
   it('matches by id, updating a step in place rather than appending a second one', () => {
-    const merged = mergePlan([step('read', 'in_progress')], [step('read', 'done', 'Read the parser')])
+    const plan = merged([step('read', 'in_progress')], [step('read', 'done', 'Read the parser')])
 
-    expect(merged).toEqual([{ id: 'read', text: 'Read the parser', status: 'done' }])
+    expect(plan).toEqual([{ id: 'read', text: 'Read the parser', status: 'done' }])
   })
 
   it('appends an id it has not seen, in the order the update gave it', () => {
-    const merged = mergePlan([step('read', 'done')], [step('tests', 'pending'), step('run', 'pending')])
+    const plan = merged([step('read', 'done')], [step('tests', 'pending'), step('run', 'pending')])
 
-    expect(merged.map((s) => s.id)).toEqual(['read', 'tests', 'run'])
-    expect(merged.map((s) => s.status)).toEqual(['done', 'pending', 'pending'])
+    expect(plan.map((s) => s.id)).toEqual(['read', 'tests', 'run'])
+    expect(plan.map((s) => s.status)).toEqual(['done', 'pending', 'pending'])
   })
 
   it('preserves a step the update never mentions, so an update cannot drop work', () => {
-    const merged = mergePlan([step('read', 'done'), step('tests', 'in_progress')], [step('tests', 'done')])
+    const plan = merged([step('read', 'done'), step('tests', 'in_progress')], [step('tests', 'done')])
 
-    expect(merged.map((s) => [s.id, s.status])).toEqual([
+    expect(plan.map((s) => [s.id, s.status])).toEqual([
       ['read', 'done'],
       ['tests', 'done'],
     ])
   })
 
   it('leaves a plan untouched when the update is empty, and stays empty when both are', () => {
-    expect(mergePlan([step('read', 'done')], [])).toEqual([step('read', 'done')])
-    expect(mergePlan([], [])).toEqual([])
+    expect(merged([step('read', 'done')], [])).toEqual([step('read', 'done')])
+    expect(merged([], [])).toEqual([])
   })
 
   it('does not mutate either side', () => {
     const current = [step('read', 'pending')]
     const update = [step('read', 'done')]
 
-    mergePlan(current, update)
+    merged(current, update)
 
     expect(current).toEqual([step('read', 'pending')])
     expect(update).toEqual([step('read', 'done')])
+  })
+
+  it('accepts a merge that lands exactly on the cap', () => {
+    const current = Array.from({ length: MAX_PLAN_STEPS - 1 }, (_, i) => step(`s${i}`, 'pending'))
+    const result = mergePlan(current, [step('last', 'pending')])
+
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.plan).toHaveLength(MAX_PLAN_STEPS)
+  })
+
+  it('refuses a merge that would pass the cap whole, reporting the count it would have reached', () => {
+    const current = Array.from({ length: MAX_PLAN_STEPS }, (_, i) => step(`s${i}`, 'pending'))
+    const result = mergePlan(current, [step('one-too-many', 'pending'), step('and-another', 'pending')])
+
+    expect(result).toEqual({ ok: false, count: MAX_PLAN_STEPS + 2 })
   })
 })
 

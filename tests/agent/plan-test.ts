@@ -16,9 +16,9 @@
  * serializer, so what is asserted is the file's contents rather than the loop's intentions.
  */
 import { strict as assert } from 'node:assert'
-import { applyAgentChunk, endTurnPlan, type AgentTurn } from '../../app/components/workbench/agent-session'
+import { applyAgentChunk, currentPlan, endTurnPlan, type AgentTurn } from '../../app/components/workbench/agent-session'
 import { rehydrateTranscript, serializeTranscript } from '../../app/components/workbench/session-transcript'
-import { executeTool, needsApproval, runAgentLoop } from '../../conveyor/modules/agent'
+import { agentModule, executeTool, needsApproval, runAgentLoop } from '../../conveyor/modules/agent'
 import { renderExport } from '../../conveyor/protocol/export'
 import { MAX_PLAN_STEPS, type PlanStep } from '../../conveyor/protocol/plan'
 import { TRANSCRIPT_VERSION, type TranscriptSnapshot } from '../../conveyor/protocol/transcript'
@@ -94,8 +94,11 @@ async function collect(iter: AsyncIterable<unknown>): Promise<Array<Record<strin
 }
 
 /** Run one scripted conversation through the real loop, with the approval gate armed. */
-async function runLoop(rounds: string[][]): Promise<Array<Record<string, unknown>>> {
-  const log: unknown[] = []
+async function runLoop(
+  rounds: string[][],
+  options: { plan?: PlanStep[]; messages?: Array<{ role: 'user'; content: string }>; log?: unknown[] } = {}
+): Promise<Array<Record<string, unknown>>> {
+  const log = options.log ?? []
   return collect(
     runAgentLoop({
       providerId: 'deepseek',
@@ -103,12 +106,27 @@ async function runLoop(rounds: string[][]): Promise<Array<Record<string, unknown
       model: 'test-model',
       // No folder is open: planning is not an action, so it must not need one.
       workspaceRoot: null,
-      messages: [{ role: 'user', content: 'refactor the parser' }],
+      messages: options.messages ?? [{ role: 'user', content: 'refactor the parser' }],
       autoApprove: false,
       signal: new AbortController().signal,
+      ...(options.plan ? { plan: options.plan } : {}),
       fetchImpl: scriptedFetch(rounds, log) as never,
     })
   )
+}
+
+/**
+ * Validate one send payload against the input schema main registers for `chatWithTools`.
+ *
+ * The schema is read off the module record rather than rebuilt here: a copy of the schema would be a
+ * test of the copy, and the boundary that bricks a send is the one conveyor runs before the handler.
+ * `undefined` means the schema accepted the payload; anything else is the issues it reported.
+ */
+async function chatWithToolsIssues(payload: unknown): Promise<readonly unknown[] | undefined> {
+  const schema = agentModule.record.chatWithTools.input
+  assert.ok(schema, 'the chatWithTools stream declares its input schema')
+  const result = await schema['~standard'].validate(payload)
+  return result.issues
 }
 
 /**
@@ -289,6 +307,137 @@ async function planIsBounded() {
   assert.equal(outcome.code, 'INVALID_TOOL_ARGS', 'a plan beyond the cap is refused by the schema, not truncated')
 }
 
+/**
+ * A declaration that would carry the merged plan past the cap is refused whole, with a code.
+ *
+ * The declaration schema caps what one call may carry, but the stored plan is the other half of the
+ * sum: declarations of twenty and six steps are each legal on their own and merge to twenty-six. The
+ * refusal keeps the stored plan exactly as it was, tells the model the cap and the count it would
+ * have reached, and leaves the next send — built the way the pane builds it, from the plan the
+ * transcript stores — a payload the input schema accepts.
+ */
+async function declarationsPastTheCapAreRefused() {
+  const first: PlanStep[] = Array.from({ length: 20 }, (_, i) => ({
+    id: `s${i}`,
+    text: `Step ${i}`,
+    status: 'pending' as const,
+  }))
+  const turn1 = await runLoop([planCallFrames('call_1', first), proseFrames('Planned.')])
+  const announced = turn1.find((c) => c.type === 'plan')?.plan as PlanStep[] | undefined
+  assert.equal(announced?.length, 20, 'a declaration inside the cap lands')
+
+  // What the transcript stores after that turn, read back the way the next send reads it.
+  const carried = currentPlan(rehydrateTranscript(record(turn1)).turns)
+  assert.equal(carried?.length, 20, 'the stored plan is the twenty steps the declaration landed')
+
+  // The next turn picks the plan up as the renderer hands it over, and declares six more: the merge
+  // would reach twenty-six, two past the cap.
+  const extra: PlanStep[] = Array.from({ length: 6 }, (_, i) => ({
+    id: `n${i}`,
+    text: `New ${i}`,
+    status: 'pending' as const,
+  }))
+  const log: unknown[] = []
+  const turn2 = await collect(
+    runAgentLoop({
+      providerId: 'deepseek',
+      apiKey: 'test-key',
+      model: 'test-model',
+      workspaceRoot: null,
+      messages: [{ role: 'user', content: 'continue' }],
+      plan: carried ?? [],
+      autoApprove: false,
+      signal: new AbortController().signal,
+      fetchImpl: scriptedFetch([planCallFrames('call_2', extra), proseFrames('Done.')], log) as never,
+    })
+  )
+
+  const result = turn2.find((c) => c.type === 'tool_result')
+  assert.equal(result?.ok, false, 'the declaration that would pass the cap is refused')
+  assert.equal(result?.code, 'PLAN_TOO_LARGE', 'with its own code, never a sentence to match')
+  const said = String(result?.output)
+  assert.ok(said.includes(String(MAX_PLAN_STEPS)), `the refusal names the cap: ${said}`)
+  assert.ok(said.includes('26'), `and the merged count the declaration would have reached: ${said}`)
+  assert.ok(/re-declare/i.test(said), `and tells the model to re-declare within the cap: ${said}`)
+  assert.equal(turn2.filter((c) => c.type === 'plan').length, 0, 'no plan chunk announces a refused merge')
+
+  // The stored plan is unchanged: the turn that ends still counts the twenty steps it was handed.
+  const notice = turn2.find((c) => c.type === 'turn_end_notice')
+  assert.equal(notice?.unfinishedSteps, 20, 'the plan in hand is the one it was handed, untouched by the refusal')
+
+  // And the model was told, not only the card: the tool message of the next request is the refusal.
+  const bodies = log as Array<{ messages?: Array<{ role: string; content: string }> }>
+  assert.ok(bodies.length >= 2, 'the loop asked the model again after the refusal')
+  const toolMessage = bodies[1].messages?.find((m) => m.role === 'tool')
+  assert.equal(toolMessage?.content, said, 'the refusal is the tool output the model reads')
+
+  // The next send carries the unchanged plan and is a payload the registered input schema accepts.
+  const issues = await chatWithToolsIssues({
+    providerId: 'deepseek',
+    model: 'test-model',
+    messages: [{ role: 'user', content: 'keep going' }],
+    workspaceRoot: null,
+    autoApprove: false,
+    plan: carried ?? undefined,
+  })
+  assert.equal(issues, undefined, `the next send's payload validates: ${JSON.stringify(issues)}`)
+}
+
+/**
+ * A conversation saved before the merged cap existed carries a 38-step plan, and still resumes.
+ *
+ * This is the bricked session's own shape: the stored transcript holds a plan from a build that
+ * merged without a cap, `currentPlan` hands it to the send verbatim, and a length check on the
+ * handover field refused the whole send as INVALID_INPUT before any provider work. The length
+ * invariant lives at write time, so the schema checks the shape only and this payload passes.
+ */
+async function legacyOverCapPlanStillSends() {
+  const legacy: PlanStep[] = Array.from({ length: 38 }, (_, i) => ({
+    id: `legacy-${i}`,
+    text: `Legacy step ${i}`,
+    status: 'pending' as const,
+  }))
+  const snapshot: TranscriptSnapshot = {
+    version: TRANSCRIPT_VERSION,
+    interrupted: false,
+    turns: [
+      { id: 'user-1', role: 'user', content: 'carry on with the refactor', steps: [] },
+      { id: 'assistant-2', role: 'assistant', content: 'Working through it.', steps: [], plan: legacy },
+    ],
+  }
+  const carried = currentPlan(rehydrateTranscript(snapshot).turns)
+  assert.equal(carried?.length, 38, 'the stored 38-step plan reads back as the checklist the checkpoint shows')
+
+  const issues = await chatWithToolsIssues({
+    providerId: 'deepseek',
+    model: 'test-model',
+    messages: [{ role: 'user', content: 'continue' }],
+    workspaceRoot: null,
+    autoApprove: false,
+    plan: carried ?? undefined,
+  })
+  assert.equal(
+    issues,
+    undefined,
+    `the next send carrying the stored plan passes the input schema: ${JSON.stringify(issues)}`
+  )
+
+  // And the send proceeds: the loop opens with the stored plan, reaches the provider, and counts it.
+  const log: unknown[] = []
+  const chunks = await runLoop([proseFrames('Continuing.')], {
+    plan: carried ?? [],
+    messages: [{ role: 'user', content: 'continue' }],
+    log,
+  })
+  assert.ok(log.length >= 1, 'the provider was asked')
+  assert.ok(
+    chunks.some((c) => c.type === 'text_delta'),
+    'the reply streamed back rather than the send stopping at the boundary'
+  )
+  const notice = chunks.find((c) => c.type === 'turn_end_notice')
+  assert.equal(notice?.unfinishedSteps, 38, 'the run carries the stored plan whole, all 38 steps counted')
+}
+
 async function main() {
   const suites: Array<[string, () => Promise<void>]> = [
     ['a declared plan reaches the renderer ungated', declaredPlan],
@@ -296,6 +445,8 @@ async function main() {
     ['a completed plan stays in the record and in the export', completedPlanStaysInTheRecord],
     ['an empty plan stays absent', planStaysAbsent],
     ['a plan beyond the cap is refused', planIsBounded],
+    ['a declaration that would merge past the cap is refused with PLAN_TOO_LARGE', declarationsPastTheCapAreRefused],
+    ['a stored legacy over-cap plan still passes the input schema and sends', legacyOverCapPlanStillSends],
   ]
 
   let failed = 0

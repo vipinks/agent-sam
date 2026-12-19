@@ -64,6 +64,7 @@ import {
   MAX_PLAN_STEPS,
   mergePlan,
   normalizePlan,
+  PLAN_TOO_LARGE,
   planStepSchema,
   reconcilePlanOnTurnEnd,
   type Plan,
@@ -187,6 +188,18 @@ export function runCommandTimeoutMs(env: NodeJS.ProcessEnv = process.env): numbe
  */
 const COMMAND_TIMED_OUT_RETRY_NOTE =
   ' Re-issue with a bound — Start-Job plus Wait-Job -Timeout, or a smoke budget — and stream progress; do not re-run the same unbounded command.'
+
+/**
+ * What a `set_plan` declaration refused by the merged cap tells the model.
+ *
+ * Three facts, each load-bearing: the cap it would have passed, the merged count the declaration
+ * would have reached, and what to do instead. A refusal naming only the cap leaves the model
+ * guessing what the declaration would have produced; one naming only the count invites the same
+ * list again. It is the tool's failure output, so it is written for the model rather than the card.
+ */
+function planTooLargeNotice(count: number): string {
+  return `The plan would have reached ${count} steps once merged, above the cap of ${MAX_PLAN_STEPS} steps. The plan was left unchanged. Re-declare the plan within ${MAX_PLAN_STEPS} steps.`
+}
 
 export const TOOL_NAMES = [
   'read_file',
@@ -1703,19 +1716,30 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
         ...(skipped ? { autoApproved: skipped } : {}),
       }
 
-      const outcome = await runCall(tool, call.function.arguments)
+      let outcome = await runCall(tool, call.function.arguments)
       if (opts.signal.aborted) return 'aborted'
 
-      yield { type: 'tool_result', callId: call.id, tool, ok: outcome.ok, code: outcome.code, output: outcome.output }
-      // A declared plan is announced after its result, so what the user sees in the checklist and what
-      // the model was told arrive in the same order they happened. Merged over the plan in hand, and
-      // only when the call carried one: a refused call or an empty list leaves the plan as it was.
+      // The merge is decided before the result is announced, because a declaration the merged cap
+      // refuses *is* a failed result: the call and the merge are the two halves of one write, and the
+      // model has to be told its list did not land. Merged over the plan in hand, and only when the
+      // call carried one: a refused call or an empty list leaves the plan as it was.
+      let mergedPlan: Plan | null = null
       if (tool === 'set_plan' && outcome.ok) {
         const declared = declaredPlan(call.function.arguments)
         if (declared) {
-          plan = mergePlan(plan, declared)
-          yield { type: 'plan', plan }
+          const merged = mergePlan(plan, declared)
+          if (merged.ok) mergedPlan = merged.plan
+          else outcome = { ok: false, code: PLAN_TOO_LARGE, output: planTooLargeNotice(merged.count) }
         }
+      }
+
+      yield { type: 'tool_result', callId: call.id, tool, ok: outcome.ok, code: outcome.code, output: outcome.output }
+      // A declared plan is announced after its result, so what the user sees in the checklist and what
+      // the model was told arrive in the same order they happened. A refused merge announces nothing:
+      // the plan in hand is what it was, and a chunk here would put a list on screen the run does not hold.
+      if (mergedPlan) {
+        plan = mergedPlan
+        yield { type: 'plan', plan }
       }
       // Failures go back to the model as ordinary tool output, which is what lets it adapt instead of
       // the run collapsing.
@@ -2289,11 +2313,15 @@ export const agentModule = defineModule({
        * empty plan of its own, so without this the one run that continues the work is the one run that
        * cannot count it, and the turn that stops again reports no unfinished steps at all.
        *
-       * Validated rather than trusted on the same terms as the resume's: it crosses the IPC boundary,
-       * and the merged plan it becomes is rendered from it. Capped like a declaration, because the two
-       * are the same list seen at two moments.
+       * Shape only, deliberately. The length invariant lives at write time — the declaration cap on
+       * `set_plan` plus the merged cap `mergePlan` enforces — and this field carries app-owned stored
+       * state the renderer is handing back, not a new declaration. A conversation saved before the
+       * merged cap existed can already hold more steps than the cap; a length check here would refuse
+       * that stored state on every send, before any provider work, and the session could never resume.
+       * So a legacy over-cap plan travels verbatim and the session resumes, while nothing new can
+       * reach the cap through this field: every write seam still holds its length.
        */
-      plan: z.array(planStepSchema).max(MAX_PLAN_STEPS).optional(),
+      plan: z.array(planStepSchema).optional(),
       /**
        * The descriptor of a provider the user added, when this run's provider is one.
        *

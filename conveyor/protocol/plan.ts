@@ -28,14 +28,26 @@ export const PLAN_STATUSES = ['pending', 'in_progress', 'done', 'interrupted'] a
 export type PlanStepStatus = (typeof PLAN_STATUSES)[number]
 
 /**
- * How many steps one declaration may carry.
+ * How many steps a plan may hold.
  *
  * A cap rather than a preference: the list arrives from the model and is rendered as a pinned list
  * above the composer, so an unbounded one would be a list that pushes the composer off the screen.
- * It is enforced at the tool boundary — the argument schema refuses rather than truncates — so the
- * model is told its declaration did not land instead of silently having steps dropped.
+ * It is enforced at write time, at the two seams a plan can grow through: the declaration schema
+ * refuses a call carrying more than the cap rather than truncating it, and `mergePlan` refuses a
+ * declaration whose merged result would carry the stored plan past it rather than truncating there
+ * either — so the model is told its declaration did not land instead of silently having steps
+ * dropped. A plan already stored past the cap by a build that had no merged cap is left as it is:
+ * the invariant is on what a declaration may write, never a rewrite of what is already on disk.
  */
 export const MAX_PLAN_STEPS = 24
+
+/**
+ * The coded refusal `mergePlan` reports when a declaration would carry the plan past the cap.
+ *
+ * A code in the tool-error family rather than a sentence: the loop turns the refusal into a failed
+ * tool outcome carrying this, and callers branch on the code rather than on the message wording.
+ */
+export const PLAN_TOO_LARGE = 'PLAN_TOO_LARGE'
 
 /** One step. `id` is the identity the model reuses to update a step rather than declare a second. */
 export const planStepSchema = z.object({
@@ -69,15 +81,33 @@ export function normalizePlan(value: unknown): Plan | null {
 }
 
 /**
- * A plan with an update applied: matching ids are updated, new ids are appended, the rest stay.
+ * What merging one declaration over the plan in hand produced: the merged plan, or the count it
+ * would have reached when that count is over `MAX_PLAN_STEPS`.
+ *
+ * A value rather than a throw, so this module stays pure and shared between main and the renderer:
+ * the loop is the side that turns a refusal into the coded tool failure and the message the model
+ * reads, and the renderer keeps reading plans with `normalizePlan`.
+ */
+export type PlanMerge = { ok: true; plan: Plan } | { ok: false; count: number }
+
+/**
+ * A plan with an update applied: matching ids are updated, new ids are appended, the rest stay —
+ * unless the merged result would exceed `MAX_PLAN_STEPS`, in which case nothing is merged.
  *
  * Written as one rule because the order and the preservation are both load-bearing. The order is the
  * model's, so a plan reads as a sequence of work rather than as whatever order a lookup produced.
  * And a step the update does not mention is kept exactly as it was, which is what makes a *partial*
  * declaration safe: a model that restates only the step it just finished cannot lose the four it has
  * not mentioned since, and the user's checklist cannot silently shrink under them.
+ *
+ * The cap is checked on the merged result rather than on the declaration alone, because the stored
+ * plan is the other half of the sum: two declarations of twenty steps are each inside the cap on
+ * their own and together would be a forty-step list. A merge past the cap is refused whole — the
+ * caller keeps the plan it already had, and `count` says what the declaration would have reached so
+ * the model can be told the cap and the count together. Refused rather than truncated, matching the
+ * declaration schema's stance: a silently shortened plan is one the model would go on working from.
  */
-export function mergePlan(current: readonly PlanStep[], update: readonly PlanStep[]): Plan {
+export function mergePlan(current: readonly PlanStep[], update: readonly PlanStep[]): PlanMerge {
   const merged = current.map((step) => ({ ...step }))
   const at = new Map(merged.map((step, index) => [step.id, index]))
 
@@ -91,7 +121,8 @@ export function mergePlan(current: readonly PlanStep[], update: readonly PlanSte
     }
   }
 
-  return merged
+  if (merged.length > MAX_PLAN_STEPS) return { ok: false, count: merged.length }
+  return { ok: true, plan: merged }
 }
 
 /**
