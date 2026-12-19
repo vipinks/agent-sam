@@ -4,6 +4,7 @@ import {
   mergePlan,
   normalizePlan,
   reconcilePlanOnTurnEnd,
+  replacePlan,
   type PlanStep,
 } from '@/conveyor/protocol/plan'
 
@@ -77,7 +78,67 @@ describe('mergePlan', () => {
     const current = Array.from({ length: MAX_PLAN_STEPS }, (_, i) => step(`s${i}`, 'pending'))
     const result = mergePlan(current, [step('one-too-many', 'pending'), step('and-another', 'pending')])
 
-    expect(result).toEqual({ ok: false, count: MAX_PLAN_STEPS + 2 })
+    expect(result).toEqual({ ok: false, count: MAX_PLAN_STEPS + 2, reason: 'growth' })
+  })
+
+  it('accepts a non-growth update on a stored plan already past the cap', () => {
+    const stored = Array.from({ length: 38 }, (_, i) => step(`legacy-${i}`, 'pending'))
+    const updates = stored.slice(0, MAX_PLAN_STEPS).map((s) => step(s.id, 'done'))
+
+    const result = mergePlan(stored, updates)
+
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.plan).toHaveLength(38)
+      expect(result.plan.map((s) => s.id)).toEqual(stored.map((s) => s.id))
+      expect(result.plan.slice(0, MAX_PLAN_STEPS).map((s) => s.status)).toEqual(updates.map(() => 'done'))
+      expect(result.plan.slice(MAX_PLAN_STEPS).map((s) => s.status)).toEqual(Array(38 - MAX_PLAN_STEPS).fill('pending'))
+    }
+  })
+
+  it('refuses growth past an over-cap stored plan, naming the growth refusal', () => {
+    const stored = Array.from({ length: 38 }, (_, i) => step(`legacy-${i}`, 'pending'))
+
+    const result = mergePlan(stored, [step('brand-new', 'pending')])
+
+    expect(result).toEqual({ ok: false, count: 39, reason: 'growth' })
+  })
+})
+
+describe('replacePlan', () => {
+  it('makes the declared steps the whole plan, in their order, with nothing from a stored plan kept', () => {
+    const declared = [step('a', 'done'), step('b', 'pending')]
+
+    const result = replacePlan(declared)
+
+    expect(result).toEqual({ ok: true, plan: declared })
+  })
+
+  it('accepts a replace that lands exactly on the cap', () => {
+    const declared = Array.from({ length: MAX_PLAN_STEPS }, (_, i) => step(`s${i}`, 'pending'))
+
+    const result = replacePlan(declared)
+
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.plan).toHaveLength(MAX_PLAN_STEPS)
+  })
+
+  it('refuses a replace declaring more than the cap, naming the replace refusal', () => {
+    const declared = Array.from({ length: MAX_PLAN_STEPS + 1 }, (_, i) => step(`s${i}`, 'pending'))
+
+    expect(replacePlan(declared)).toEqual({ ok: false, count: MAX_PLAN_STEPS + 1, reason: 'replace' })
+  })
+
+  it('does not alias the declared steps', () => {
+    const declared = [step('a', 'pending')]
+
+    const result = replacePlan(declared)
+
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      result.plan[0].status = 'done'
+      expect(declared).toEqual([step('a', 'pending')])
+    }
   })
 })
 

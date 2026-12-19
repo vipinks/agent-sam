@@ -22,7 +22,7 @@ import { agentModule, executeTool, needsApproval, runAgentLoop } from '../../con
 import { renderExport } from '../../conveyor/protocol/export'
 import { MAX_PLAN_STEPS, type PlanStep } from '../../conveyor/protocol/plan'
 import { TRANSCRIPT_VERSION, type TranscriptSnapshot } from '../../conveyor/protocol/transcript'
-import { AUTO_CONTINUE_MAX } from '../../conveyor/protocol/turn-end'
+import { AUTO_CONTINUE_MAX, planUnfinishedNotice, unfinishedPlanSteps } from '../../conveyor/protocol/turn-end'
 
 const results: string[] = []
 
@@ -48,8 +48,8 @@ function sseResponse(frames: string[], chunkSize = 64): Response {
  * frames, and a plan is the one tool whose arguments are a structure rather than a path, so this is
  * where a fragmenting bug would show as a plan of one step with truncated text.
  */
-function planCallFrames(callId: string, steps: readonly PlanStep[]): string[] {
-  const args = JSON.stringify({ steps })
+function planCallFrames(callId: string, steps: readonly PlanStep[], replace = false): string[] {
+  const args = JSON.stringify(replace ? { steps, replace: true } : { steps })
   const half = Math.floor(args.length / 2)
   return [
     JSON.stringify({
@@ -557,6 +557,244 @@ async function legacyOverCapPlanStillResumes() {
   assert.equal(notice?.unfinishedSteps, 38, 'the turn that ends is the paused one, still counting the 38 stored steps')
 }
 
+/**
+ * The stored plan the bricked session carries: 38 steps, saved before the merged cap existed.
+ *
+ * Built fresh per case so one case's merge cannot leak into the next one's store.
+ */
+function legacyStoredPlan(): PlanStep[] {
+  return Array.from({ length: 38 }, (_, i) => ({
+    id: `legacy-${i}`,
+    text: `Legacy step ${i}`,
+    status: 'pending' as const,
+  }))
+}
+
+/**
+ * R1: a non-growth declaration over a stored over-cap plan lands — existing ids only, no new ones.
+ *
+ * The merged count is the stored 38, which is not more than `max(MAX_PLAN_STEPS, 38)`: the update
+ * rewrites statuses of steps that are already there and adds nothing. Before the escape hatch this
+ * was refused PLAN_TOO_LARGE over the 24 cap, freezing every legacy checklist at its stored state.
+ */
+async function legacyOverCapPlanAcceptsNonGrowthUpdates() {
+  const legacy = legacyStoredPlan()
+  const declared: PlanStep[] = legacy.slice(0, MAX_PLAN_STEPS).map((step) => ({ ...step, status: 'done' as const }))
+
+  const chunks = await runLoop([planCallFrames('call_1', declared), proseFrames('Progress noted.')], {
+    plan: legacy,
+    messages: [{ role: 'user', content: 'continue' }],
+  })
+
+  const result = chunks.find((c) => c.type === 'tool_result')
+  assert.equal(result?.ok, true, `a non-growth update on a stored over-cap plan must land: ${String(result?.output)}`)
+  assert.notEqual(result?.code, 'PLAN_TOO_LARGE', 'a status-only update is not a growth refusal')
+
+  const plans = chunks.filter((c) => c.type === 'plan').map((c) => c.plan as PlanStep[])
+  assert.equal(plans.length, 1, 'the merged plan is announced')
+  assert.equal(plans[0].length, 38, 'the stored 38 steps are kept whole, nothing truncated')
+  assert.deepEqual(
+    plans[0].map((s) => s.id),
+    legacy.map((s) => s.id),
+    'in the stored order'
+  )
+  assert.deepEqual(
+    plans[0].slice(0, MAX_PLAN_STEPS).map((s) => s.status),
+    Array.from({ length: MAX_PLAN_STEPS }, () => 'done'),
+    'the declared existing ids are updated to done'
+  )
+  assert.deepEqual(
+    plans[0].slice(MAX_PLAN_STEPS).map((s) => s.status),
+    Array.from({ length: 38 - MAX_PLAN_STEPS }, () => 'pending'),
+    'the steps the declaration did not mention are untouched'
+  )
+
+  const stored = record(chunks).turns[0].plan
+  assert.equal(stored?.length, 38, 'the turn stores the merged 38-step plan')
+  assert.equal(stored?.filter((s) => s.status === 'done').length, MAX_PLAN_STEPS, 'with the updated statuses')
+
+  const notice = chunks.find((c) => c.type === 'turn_end_notice')
+  assert.equal(notice?.unfinishedSteps, 38 - MAX_PLAN_STEPS, 'and the ending counts only the steps still open')
+}
+
+/**
+ * R2 (guard): adding a new id to the stored 38 is growth past `max(24, 38)` and is still refused.
+ *
+ * The escape hatch is for non-growth declarations only: the merged count would be 39, which is past
+ * the stored count, so the refusal stands and the store is untouched.
+ */
+async function legacyOverCapPlanStillRefusesGrowth() {
+  const legacy = legacyStoredPlan()
+  const growth: PlanStep[] = [{ id: 'legacy-new', text: 'A brand new step', status: 'pending' }]
+
+  const chunks = await runLoop([planCallFrames('call_1', growth), proseFrames('Trying.')], {
+    plan: legacy,
+    messages: [{ role: 'user', content: 'continue' }],
+  })
+
+  const result = chunks.find((c) => c.type === 'tool_result')
+  assert.equal(result?.ok, false, 'adding a new id over a stored 38-step plan is growth and is refused')
+  assert.equal(result?.code, 'PLAN_TOO_LARGE', 'with the growth code')
+  assert.ok(
+    String(result?.output).includes('39'),
+    `the refusal names the count it would have reached: ${String(result?.output)}`
+  )
+  assert.equal(chunks.filter((c) => c.type === 'plan').length, 0, 'no plan chunk announces a refused merge')
+
+  const notice = chunks.find((c) => c.type === 'turn_end_notice')
+  assert.equal(notice?.unfinishedSteps, 38, 'the stored plan is unchanged, all 38 steps still open')
+}
+
+/**
+ * D2: when the store is over cap, the growth refusal names both escapes — the non-growth update
+ * path, and replace bounded at 24.
+ */
+async function overCapGrowthRefusalNamesBothEscapes() {
+  const legacy = legacyStoredPlan()
+  const growth: PlanStep[] = [{ id: 'legacy-new', text: 'A brand new step', status: 'pending' }]
+
+  const chunks = await runLoop([planCallFrames('call_1', growth), proseFrames('Trying.')], {
+    plan: legacy,
+    messages: [{ role: 'user', content: 'continue' }],
+  })
+
+  const said = String(chunks.find((c) => c.type === 'tool_result')?.output)
+  assert.ok(said.includes(String(MAX_PLAN_STEPS)), `the refusal names the cap: ${said}`)
+  assert.ok(/existing/i.test(said) && /without adding/i.test(said), `it names the non-growth update path: ${said}`)
+  assert.ok(/replace/i.test(said), `and the replace escape: ${said}`)
+  assert.ok(said.includes('24') || said.includes(String(MAX_PLAN_STEPS)), `replace is bounded at the cap: ${said}`)
+}
+
+/**
+ * R3: `replace: true` with 24 steps makes the declared 24 the whole stored plan, even on a legacy 38.
+ *
+ * The declared ids are all new, so under a merge they would have grown the plan to 62 and been
+ * refused; replace refuses to merge at all and refuses only a declaration above 24.
+ */
+async function replaceReplacesALegacyOverCapPlan() {
+  const legacy = legacyStoredPlan()
+  const fresh: PlanStep[] = Array.from({ length: MAX_PLAN_STEPS }, (_, i) => ({
+    id: `fresh-${i}`,
+    text: `Fresh step ${i}`,
+    status: 'pending' as const,
+  }))
+
+  const chunks = await runLoop([planCallFrames('call_1', fresh, true), proseFrames('Plan replaced.')], {
+    plan: legacy,
+    messages: [{ role: 'user', content: 'continue' }],
+  })
+
+  const result = chunks.find((c) => c.type === 'tool_result')
+  assert.equal(result?.ok, true, `a replace of 24 steps must land on the legacy plan: ${String(result?.output)}`)
+
+  const plans = chunks.filter((c) => c.type === 'plan').map((c) => c.plan as PlanStep[])
+  assert.equal(plans.length, 1, 'the replaced plan is announced')
+  assert.deepEqual(plans[0], fresh, 'the stored plan becomes exactly the declared 24 steps')
+  assert.deepEqual(record(chunks).turns[0].plan, fresh, 'and the turn records exactly those 24')
+
+  const notice = chunks.find((c) => c.type === 'turn_end_notice')
+  assert.equal(notice?.unfinishedSteps, MAX_PLAN_STEPS, 'the ending counts the 24 replaced steps, not the old 38')
+}
+
+/**
+ * R4 (guard): a replace declaring 25 steps is refused, and a declaration with no `replace` arg still
+ * merges exactly as it did.
+ */
+async function replaceBeyondTheCapIsRefusedAndDefaultStillMerges() {
+  const legacy = legacyStoredPlan()
+  const tooMany: PlanStep[] = Array.from({ length: MAX_PLAN_STEPS + 1 }, (_, i) => ({
+    id: `over-${i}`,
+    text: `Over ${i}`,
+    status: 'pending' as const,
+  }))
+
+  const refused = await runLoop([planCallFrames('call_1', tooMany, true), proseFrames('Nope.')], {
+    plan: legacy,
+    messages: [{ role: 'user', content: 'continue' }],
+  })
+  const refusal = refused.find((c) => c.type === 'tool_result')
+  assert.equal(refusal?.ok, false, 'a replace declaring 25 steps is refused')
+  assert.equal(refusal?.code, 'INVALID_TOOL_ARGS', 'by the declaration cap, before any merge is considered')
+  assert.equal(refused.filter((c) => c.type === 'plan').length, 0, 'and announces no plan')
+  assert.equal(
+    refused.find((c) => c.type === 'turn_end_notice')?.unfinishedSteps,
+    38,
+    'the stored plan is unchanged by the refused replace'
+  )
+
+  // No `replace` argument: the declaration merges over the stored plan as it always did.
+  const stored: PlanStep[] = [
+    { id: 'read', text: 'Read the parser', status: 'in_progress' },
+    { id: 'tests', text: 'Add tests for it', status: 'pending' },
+  ]
+  const merged = await runLoop(
+    [
+      planCallFrames('call_1', [
+        { id: 'read', text: 'Read the parser', status: 'done' },
+        { id: 'ship', text: 'Summarise the change', status: 'pending' },
+      ]),
+      proseFrames('Done.'),
+    ],
+    { plan: stored, messages: [{ role: 'user', content: 'continue' }] }
+  )
+  const plans = merged.filter((c) => c.type === 'plan').map((c) => c.plan as PlanStep[])
+  assert.equal(plans.length, 1, 'a default declaration still announces its merged plan')
+  assert.deepEqual(
+    plans[0].map((s) => [s.id, s.status]),
+    [
+      ['read', 'done'],
+      ['tests', 'pending'],
+      ['ship', 'pending'],
+    ],
+    `default declarations still merge: ${JSON.stringify(plans[0])}`
+  )
+}
+
+/**
+ * R5: after a non-growth all-done update on the legacy plan, the turn-end predicate sees zero open
+ * steps — so the notice and the auto-continue it used to trigger both stay away.
+ *
+ * The schema still caps one declaration at 24, so marking all 38 existing ids done takes two
+ * non-growth declarations. Before the escape hatch both were refused and the turn ended counting 38.
+ */
+async function allDoneLegacyPlanLeavesNothingOpen() {
+  const legacy = legacyStoredPlan()
+  const first: PlanStep[] = legacy.slice(0, MAX_PLAN_STEPS).map((step) => ({ ...step, status: 'done' as const }))
+  const rest: PlanStep[] = legacy.slice(MAX_PLAN_STEPS).map((step) => ({ ...step, status: 'done' as const }))
+
+  const chunks = await runLoop(
+    [planCallFrames('call_1', first), planCallFrames('call_2', rest), proseFrames('All done.')],
+    { plan: legacy, messages: [{ role: 'user', content: 'continue' }] }
+  )
+
+  const outcomes = chunks.filter((c) => c.type === 'tool_result')
+  assert.equal(outcomes.length, 2, 'both non-growth declarations ran')
+  assert.deepEqual(
+    outcomes.map((c) => c.ok),
+    [true, true],
+    `both non-growth updates land: ${JSON.stringify(outcomes.map((c) => c.output))}`
+  )
+
+  const plans = chunks.filter((c) => c.type === 'plan').map((c) => c.plan as PlanStep[])
+  assert.equal(plans.length, 2, 'each declaration announces the merged plan')
+  assert.equal(plans[1].length, 38, 'the stored plan is still the 38 steps')
+  assert.deepEqual(
+    plans[1].map((s) => s.status),
+    Array.from({ length: 38 }, () => 'done'),
+    'every stored step is done'
+  )
+  assert.equal(unfinishedPlanSteps(plans[1]), 0, 'the turn-end predicate sees zero open steps')
+  assert.equal(planUnfinishedNotice(plans[1], 'model_stop'), null, 'so there is no plan-unfinished notice')
+
+  assert.equal(
+    chunks.some((c) => c.type === 'turn_end_notice'),
+    false,
+    'a stored plan with every step done ends without a notice'
+  )
+  assert.equal(chunks.filter((c) => c.type === 'auto_continue').length, 0, 'and is not auto-continued')
+  assert.equal(chunks.at(-1)?.reason, 'complete', 'it ends the ordinary way')
+}
+
 async function main() {
   const suites: Array<[string, () => Promise<void>]> = [
     ['a declared plan reaches the renderer ungated', declaredPlan],
@@ -567,6 +805,21 @@ async function main() {
     ['a declaration that would merge past the cap is refused with PLAN_TOO_LARGE', declarationsPastTheCapAreRefused],
     ['a stored legacy over-cap plan still passes the input schema and sends', legacyOverCapPlanStillSends],
     ['a paused over-cap session still passes the resume schema and goes on', legacyOverCapPlanStillResumes],
+    ['R1: a non-growth update on a stored legacy over-cap plan lands', legacyOverCapPlanAcceptsNonGrowthUpdates],
+    [
+      'R2: adding a new id to the stored legacy plan is still refused, store unchanged',
+      legacyOverCapPlanStillRefusesGrowth,
+    ],
+    [
+      'D2: an over-cap growth refusal names the non-growth path and replace at 24',
+      overCapGrowthRefusalNamesBothEscapes,
+    ],
+    ['R3: replace with 24 steps makes the legacy plan exactly those 24', replaceReplacesALegacyOverCapPlan],
+    [
+      'R4: replace with 25 is refused and a default declaration still merges',
+      replaceBeyondTheCapIsRefusedAndDefaultStillMerges,
+    ],
+    ['R5: an all-done non-growth update leaves zero open steps and no notice', allDoneLegacyPlanLeavesNothingOpen],
   ]
 
   let failed = 0

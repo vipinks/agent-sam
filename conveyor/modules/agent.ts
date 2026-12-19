@@ -67,7 +67,9 @@ import {
   PLAN_TOO_LARGE,
   planStepSchema,
   reconcilePlanOnTurnEnd,
+  replacePlan,
   type Plan,
+  type PlanMergeRefusal,
   type PlanStep,
 } from '../protocol/plan'
 import { readMentions } from './mentions'
@@ -121,10 +123,11 @@ import { comboForRun, currentComboRegistry } from './combos'
  * `set_plan` is the one tool exempt from that gate. Every other tool is gated because it touches the
  * disk, a shell or the network through `executeTool`, and consent is the point of the gate. This one
  * writes nothing, spawns nothing and reaches nothing: it declares an ordered list of steps, merges it
- * over the plan in hand, and yields the result as a chunk. A pause in front of it would be a consent
- * dialog with nothing behind it — and a consent dialog with nothing behind it is how a user is
- * trained to dismiss the ones that matter. The exemption is therefore a property of the tool, stated
- * in `needsApproval`, rather than a special case in the loop where the gating decision is made.
+ * over the plan in hand (or, with `replace: true`, puts it in place of the plan), and yields the result
+ * as a chunk. A pause in front of it would be a consent dialog with nothing behind it — and a consent
+ * dialog with nothing behind it is how a user is trained to dismiss the ones that matter. The
+ * exemption is therefore a property of the tool, stated in `needsApproval`, rather than a special case
+ * in the loop where the gating decision is made.
  */
 
 /**
@@ -190,14 +193,25 @@ const COMMAND_TIMED_OUT_RETRY_NOTE =
   ' Re-issue with a bound — Start-Job plus Wait-Job -Timeout, or a smoke budget — and stream progress; do not re-run the same unbounded command.'
 
 /**
- * What a `set_plan` declaration refused by the merged cap tells the model.
+ * What a `set_plan` declaration refused at the cap tells the model.
  *
  * Three facts, each load-bearing: the cap it would have passed, the merged count the declaration
  * would have reached, and what to do instead. A refusal naming only the cap leaves the model
  * guessing what the declaration would have produced; one naming only the count invites the same
  * list again. It is the tool's failure output, so it is written for the model rather than the card.
+ *
+ * When the stored plan is already past the cap, the advice names both escapes: a non-growth
+ * declaration that only updates ids the stored plan already holds, and `replace: true` with the
+ * whole plan bounded at `MAX_PLAN_STEPS`. A replace refused for declaring too many steps is told
+ * that bound as well. A normal store keeps the plain re-declare advice.
  */
-function planTooLargeNotice(count: number): string {
+function planTooLargeNotice(count: number, stored: number, reason: PlanMergeRefusal): string {
+  if (reason === 'replace') {
+    return `A replace declaring ${count} steps is above the cap of ${MAX_PLAN_STEPS} steps. The plan was left unchanged. Declare at most ${MAX_PLAN_STEPS} steps, with or without replace.`
+  }
+  if (stored > MAX_PLAN_STEPS) {
+    return `The plan would have reached ${count} steps once merged, above the cap of ${MAX_PLAN_STEPS} steps, and the stored plan already holds ${stored}. The plan was left unchanged. Update existing step ids without adding any new ones, or declare the whole plan again with replace: true within ${MAX_PLAN_STEPS} steps.`
+  }
   return `The plan would have reached ${count} steps once merged, above the cap of ${MAX_PLAN_STEPS} steps. The plan was left unchanged. Re-declare the plan within ${MAX_PLAN_STEPS} steps.`
 }
 
@@ -290,8 +304,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'set_plan',
-      description:
-        'Declare the plan for the work in hand as an ordered list of steps. Send the whole list every time: an entry whose id already exists updates that step, an id that is new is added, and a step you leave out is kept exactly as it was. Mark the one step you are working on in_progress, and nothing else. This only records the plan for the user — it reads and writes no files and runs no commands.',
+      description: `Declare the plan for the work in hand as an ordered list of steps. By default a declaration merges: an entry whose id already exists updates that step, an id that is new is added, and a step you leave out is kept exactly as it was. Mark the one step you are working on in_progress, and nothing else. When the merged plan would pass ${MAX_PLAN_STEPS} steps there are two ways out: update existing step ids without adding any new ones, which lands even on a stored plan already over ${MAX_PLAN_STEPS}, or pass replace: true to make the declared steps the whole plan instead, which is refused above ${MAX_PLAN_STEPS} steps. This only records the plan for the user — it reads and writes no files and runs no commands.`,
       parameters: {
         type: 'object',
         properties: {
@@ -312,6 +325,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
               required: ['id', 'text', 'status'],
               additionalProperties: false,
             },
+          },
+          replace: {
+            type: 'boolean',
+            description: `Replace the whole plan with the declared steps instead of merging over the stored one; the declaration may carry at most ${MAX_PLAN_STEPS} steps`,
           },
         },
         required: ['steps'],
@@ -366,7 +383,10 @@ const TOOL_ARG_SCHEMAS = {
   run_command: z.object({ command: z.string().min(1), cwd: z.string().optional() }),
   // A plan beyond the cap is refused rather than truncated, so the model is told its declaration did
   // not land instead of having steps dropped and then working from a list the user cannot see.
-  set_plan: z.object({ steps: z.array(planStepSchema).min(1).max(MAX_PLAN_STEPS) }),
+  // `replace` makes the declared steps the whole plan instead of merging over the stored one; the
+  // same cap bounds the declaration either way, and merge-or-replace is decided by the loop, where
+  // the plan in hand is known.
+  set_plan: z.object({ steps: z.array(planStepSchema).min(1).max(MAX_PLAN_STEPS), replace: z.boolean().optional() }),
   web_fetch: z
     .object({ url: z.string().min(1) })
     .refine((value) => isFetchableUrl(value.url), 'Only http(s) URLs can be fetched.'),
@@ -377,7 +397,7 @@ const TOOL_ARG_SCHEMAS = {
  * tool is treated as needing approval, because the safer default for something unclassified is to
  * ask.
  *
- * Both exemptions are tools that cannot act on anything outside this process. `set_plan` merges a
+ * Both exemptions are tools that cannot act on anything outside this process. `set_plan` writes a
  * list and yields it, which is why a walk never stops in front of it and why a run can announce a
  * plan mid-turn without stopping to ask — the property the node plan suite asserts directly.
  */
@@ -713,11 +733,12 @@ export type AgentChunk =
     }
   | { type: 'tool_result'; callId: string; tool: string; ok: boolean; code?: string; output: string }
   /**
-   * The plan as it stands after a `set_plan` declaration, merged in the loop rather than handed over
-   * exactly as the model sent it.
+   * The plan as it stands after a `set_plan` declaration — merged over the plan in hand, or replaced
+   * whole by a `replace: true` declaration, in the loop rather than handed over exactly as the model
+   * sent it.
    *
-   * Merged here, once, for the same reason the transcript shape is shared: the renderer would
-   * otherwise have to merge as well, and two merges can disagree. The chunk therefore carries the
+   * Written here, once, for the same reason the transcript shape is shared: the renderer would
+   * otherwise have to write as well, and two writes can disagree. The chunk therefore carries the
    * whole plan — a checklist is small, and a diff of one would be a second representation to keep
    * correct — and it is announced on every declaration rather than only when something changed, so the
    * UI has one rule to follow instead of two.
@@ -1210,6 +1231,23 @@ function declaredPlan(argsJson: string): Plan | null {
     return normalizePlan((parsed as { steps?: unknown })?.steps)
   } catch {
     return null
+  }
+}
+
+/**
+ * Whether a `set_plan` call asked to replace the plan whole rather than merge over it.
+ *
+ * Read as strictly as the flag is written: only a literal `true` selects replace, so a missing,
+ * malformed or non-boolean value leaves the call on the default merge path. Parsed from the same
+ * arguments as `declaredPlan`, leniently, because the schema is what refuses a malformed call —
+ * this only chooses which pure rule the landed declaration goes through.
+ */
+function declaredReplace(argsJson: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(argsJson || '{}')
+    return (parsed as { replace?: unknown })?.replace === true
+  } catch {
+    return false
   }
 }
 
@@ -1719,17 +1757,25 @@ export async function* runAgentLoop(opts: LoopOptions): AsyncGenerator<AgentChun
       let outcome = await runCall(tool, call.function.arguments)
       if (opts.signal.aborted) return 'aborted'
 
-      // The merge is decided before the result is announced, because a declaration the merged cap
-      // refuses *is* a failed result: the call and the merge are the two halves of one write, and the
-      // model has to be told its list did not land. Merged over the plan in hand, and only when the
-      // call carried one: a refused call or an empty list leaves the plan as it was.
+      // The write is decided before the result is announced, because a declaration the cap refuses
+      // *is* a failed result: the call and the write are the two halves of one act, and the model has
+      // to be told its list did not land. A `replace: true` declaration makes the declared steps the
+      // whole plan; without it the declaration merges over the plan in hand — and either rule is
+      // applied only when the call carried a usable list: a refused call or an empty list leaves the
+      // plan as it was.
       let mergedPlan: Plan | null = null
       if (tool === 'set_plan' && outcome.ok) {
         const declared = declaredPlan(call.function.arguments)
         if (declared) {
-          const merged = mergePlan(plan, declared)
-          if (merged.ok) mergedPlan = merged.plan
-          else outcome = { ok: false, code: PLAN_TOO_LARGE, output: planTooLargeNotice(merged.count) }
+          const written = declaredReplace(call.function.arguments) ? replacePlan(declared) : mergePlan(plan, declared)
+          if (written.ok) mergedPlan = written.plan
+          else {
+            outcome = {
+              ok: false,
+              code: PLAN_TOO_LARGE,
+              output: planTooLargeNotice(written.count, plan.length, written.reason),
+            }
+          }
         }
       }
 
@@ -2314,8 +2360,9 @@ export const agentModule = defineModule({
        * cannot count it, and the turn that stops again reports no unfinished steps at all.
        *
        * Shape only, deliberately. The length invariant lives at write time — the declaration cap on
-       * `set_plan` plus the merged cap `mergePlan` enforces — and this field carries app-owned stored
-       * state the renderer is handing back, not a new declaration. A conversation saved before the
+       * `set_plan`, the merged bound `mergePlan` enforces and the replace cap `replacePlan` enforces —
+       * and this field carries app-owned stored state the renderer is handing back, not a new
+       * declaration. A conversation saved before the
        * merged cap existed can already hold more steps than the cap; a length check here would refuse
        * that stored state on every send, before any provider work, and the session could never resume.
        * So a legacy over-cap plan travels verbatim and the session resumes, while nothing new can
@@ -2419,8 +2466,9 @@ export const agentModule = defineModule({
        *
        * Shape only, deliberately — the same handover as `chatWithTools`'s plan field, seen at the other
        * seam a stored plan leaves by. The length invariant lives at write time: the declaration cap on
-       * `set_plan` plus the merged cap `mergePlan` enforces. This field carries app-owned stored state
-       * the renderer is handing back, not a new declaration, and a conversation saved before the merged
+       * `set_plan`, the merged bound `mergePlan` enforces and the replace cap `replacePlan` enforces.
+       * This field carries app-owned stored state the renderer is handing back, not a new declaration,
+       * and a conversation saved before the merged
        * cap existed can already hold more steps than the cap. A length check here would refuse that
        * stored plan when the user answers the pause's card — after the send that opened the turn had
        * been let through — so the one session the unbrick was for would still never get past its pause.
