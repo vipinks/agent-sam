@@ -1,0 +1,2 @@
+# Harness memory directory: untracked agent state, never part of the app.
+.dsh-meow/

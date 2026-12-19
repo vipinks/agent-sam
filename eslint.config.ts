@@ -17,6 +17,7 @@ export default [
       // the way this one did — an ignored path cannot contribute errors even if it grows again.
       '.preview/**',
       'temp/**', // agent scratch directory: gitignored, never part of the app
+      '.dsh-meow/**', // harness memory directory: untracked agent state, never part of the app
 
       '.vscode/**',
       '.git/**',
