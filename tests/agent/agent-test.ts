@@ -1542,6 +1542,9 @@ const PLAN_NEXT_ACTION_CLAUSE =
   'Never end your turn on an announced next action: the narration and the tool call that performs it belong in the same message; if you name a step you are about to take, take it in this message.'
 const PLAN_DONE_VERIFIED_CLAUSE =
   'Never mark a plan step done while its work remains; a step is done only when its effect is verified in the tree or in the running app.'
+/** D5: the closing-marker clause, pinned whole beside the two clauses above it. */
+const PLAN_CLOSING_MARKER_CLAUSE =
+  'When the work is genuinely complete, end your final message with the line [[TURN-COMPLETE]]; emit that marker only when the work is genuinely complete, because a stop without it is continued automatically.'
 
 async function thePlanDisciplinePinsItsClauses() {
   // Appended to the plan discipline itself, after the call-timing line it already carried.
@@ -1561,6 +1564,11 @@ async function thePlanDisciplinePinsItsClauses() {
     1,
     'the done-means-verified clause is part of the plan discipline, whole and once'
   )
+  assert.equal(
+    PLAN_DISCIPLINE_NOTE.split(PLAN_CLOSING_MARKER_CLAUSE).length - 1,
+    1,
+    'the closing-marker clause is part of the plan discipline, whole and once'
+  )
 
   for (const [platform, prompt] of [
     ['win32', agentSystemPrompt('win32')],
@@ -1578,9 +1586,14 @@ async function thePlanDisciplinePinsItsClauses() {
       1,
       `the done-means-verified clause appears whole, once, in the composed prompt on ${platform}`
     )
+    assert.equal(
+      prompt.split(PLAN_CLOSING_MARKER_CLAUSE).length - 1,
+      1,
+      `the closing-marker clause appears whole, once, in the composed prompt on ${platform}`
+    )
   }
 
-  // And both reach the provider on a real send: the standing message is the only place they live.
+  // And all three reach the provider on a real send: the standing message is the only place they live.
   const log: unknown[] = []
   await collect(
     runAgentLoop({
@@ -1599,7 +1612,8 @@ async function thePlanDisciplinePinsItsClauses() {
   assert.equal(sent.length, 1, 'the standing instruction is the only system message here')
   assert.equal(sent[0].split(PLAN_NEXT_ACTION_CLAUSE).length - 1, 1, 'the first clause reaches the provider whole')
   assert.equal(sent[0].split(PLAN_DONE_VERIFIED_CLAUSE).length - 1, 1, 'and the second clause does too')
-  results.push('the plan discipline carries its two new clauses, pinned whole on every platform and on the wire')
+  assert.equal(sent[0].split(PLAN_CLOSING_MARKER_CLAUSE).length - 1, 1, 'and the closing-marker clause does as well')
+  results.push('the plan discipline carries its three clauses, pinned whole on every platform and on the wire')
 }
 
 // ---------------------------------------------------------------- the role a conversation runs as

@@ -74,10 +74,22 @@ export const PLAN_DONE_VERIFIED_CLAUSE =
   'Never mark a plan step done while its work remains; a step is done only when its effect is verified in the tree or in the running app.'
 
 /**
- * The whole plan discipline: the call-timing line with the narration and verification clauses
- * appended, composed so the standing instruction carries all three in one message.
+ * The closing-marker clause: the one deliberate closing signal the protocol has, spelled exactly.
+ *
+ * D1's sentinel is only useful if the model knows it exists and when to emit it. The clause states
+ * both halves the loop's rule relies on: the sentinel is the last non-empty line of the final message
+ * and is emitted only when the work is genuinely complete, and a stop without it is continued
+ * automatically — which is true of the markerless tier the loop now spends. One sentence, concrete
+ * in the same way the other clauses are: the model can check its own last line against it.
  */
-export const PLAN_DISCIPLINE_NOTE = `${PLAN_TIMING_CLAUSE} ${PLAN_NEXT_ACTION_CLAUSE} ${PLAN_DONE_VERIFIED_CLAUSE}`
+export const PLAN_CLOSING_MARKER_CLAUSE =
+  'When the work is genuinely complete, end your final message with the line [[TURN-COMPLETE]]; emit that marker only when the work is genuinely complete, because a stop without it is continued automatically.'
+
+/**
+ * The whole plan discipline: the call-timing line with the narration, verification and closing-marker
+ * clauses appended, composed so the standing instruction carries all four in one message.
+ */
+export const PLAN_DISCIPLINE_NOTE = `${PLAN_TIMING_CLAUSE} ${PLAN_NEXT_ACTION_CLAUSE} ${PLAN_DONE_VERIFIED_CLAUSE} ${PLAN_CLOSING_MARKER_CLAUSE}`
 
 /**
  * The one extra line a Windows machine needs: what its terminal actually is.

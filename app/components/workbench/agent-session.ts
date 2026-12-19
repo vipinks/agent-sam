@@ -11,6 +11,7 @@ import {
   isResumable,
   midWorkNotice,
   planUnfinishedNotice,
+  stripClosingMarker,
   TURN_END_CAUSES,
   type TurnEndCause,
 } from '@/conveyor/protocol/turn-end'
@@ -337,6 +338,15 @@ export interface TurnEndNotice {
    */
   midWork?: boolean
   /**
+   * The markerless handback: a plain stop with no open plan and no closing marker, after the
+   * markerless tier's one rescue was spent (Phase 50, D4).
+   *
+   * Distinct from `unfinishedSteps` and from `midWork`, stored like them so a reopened conversation
+   * still says the turn stopped without closing rather than falling back to the ordinary ending that
+   * says nothing. The wording is the card's own; this is only the fact.
+   */
+  markerless?: boolean
+  /**
    * What this turn's combo walk did, when it ran through one.
    *
    * Present when a member was skipped or failed, or when every member did. The card draws the serving
@@ -481,9 +491,10 @@ export interface AgentChunkEffect {
    *
    * Reported rather than acted on, like every other effect here: the component is the side that
    * knows whether an ending is worth saying anything about, and for `model_stop` the answer is
-   * nothing at all.
+   * nothing at all. `closing` echoes main's closing-marker flag: the reducer has already trimmed
+   * the trailing sentinel line from the turn's text when it was set.
    */
-  turnEnd?: { cause: TurnEndCause }
+  turnEnd?: { cause: TurnEndCause; closing?: boolean }
   /**
    * A turn that died, with the flag the Continue button reads.
    *
@@ -926,7 +937,16 @@ export function applyAgentChunk(
       // saying arrive as the notice below.
       const cause = asTurnEndCause(c.cause)
       if (!cause) return { turns, effect: {} }
-      return { turns, effect: { turnEnd: { cause } } }
+      // The closing marker's renderer half (Phase 50, D1): it never parses text — it trims the
+      // trailing marker line from the turn only when main's flag says the reply closed on purpose.
+      // Without the flag the streamed text is kept byte for byte, sentinel line and all.
+      const closing = c.closing === true
+      return {
+        turns: closing
+          ? replaceTurn(turns, turnId, (turn) => ({ ...turn, content: stripClosingMarker(turn.content) }))
+          : turns,
+        effect: { turnEnd: closing ? { cause, closing: true } : { cause } },
+      }
     }
 
     case 'turn_end_notice': {
@@ -947,6 +967,9 @@ export function applyAgentChunk(
       const unfinishedSteps =
         typeof c.unfinishedSteps === 'number' && c.unfinishedSteps > 0 ? c.unfinishedSteps : undefined
       const midWork = c.midWork === true
+      // The markerless handback, read as a strict boolean like the other flags: a value this build
+      // cannot read leaves the flag absent rather than putting an empty card on screen.
+      const markerless = c.markerless === true
       const combo = readComboReport(c.combo)
       const notice: TurnEndNotice = {
         cause,
@@ -954,6 +977,7 @@ export function applyAgentChunk(
         ...(failure === null ? {} : { failure }),
         ...(unfinishedSteps ? { unfinishedSteps } : {}),
         ...(midWork ? { midWork: true } : {}),
+        ...(markerless ? { markerless: true } : {}),
         ...(combo === null ? {} : { combo }),
       }
       // The ending is recorded here rather than routed through `endTurn`: the engine path writes its own
@@ -1354,8 +1378,9 @@ export function endTurnPlan(turns: AgentTurn[], turnId: string): AgentTurn[] {
  * planless turn is the other case, and it now says it was stopped rather than disappearing in silence.
  *
  * A notice already on the turn is left alone: that one is the diagnosis of the reply, and a second
- * card claiming the same ending would be the same news twice. A turn whose plan is finished is left
- * alone too, which is what keeps the card off the ordinary ending.
+ * card claiming the same ending would be the same news twice. A recorded ending wins — including
+ * main's markerless handback (Phase 50, D4), so the generic mid-work card cannot stack on it. A turn
+ * whose plan is finished is left alone too, which is what keeps the card off the ordinary ending.
  *
  * The cause defaults to the ordinary one, and the ordinary one words nothing: for a denial or an
  * ordinary completion there is no reply to diagnose, and naming one that did not happen would be worse

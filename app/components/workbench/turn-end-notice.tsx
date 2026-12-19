@@ -29,6 +29,12 @@ import { SurfaceProvider } from '../ui/surface'
  * flag is what keeps the map's ordinary silence intact: three tool steps that end in a completed
  * answer are work, and a short answer is not an incident.
  *
+ * The markerless handback is the other ending the ordinary `model_stop` now carries. The loop rescues
+ * a plain stop with no open plan and no closing marker once; the stop past that is announced with
+ * `markerless`, which this card words as stopping without a closing signal after its automatic
+ * continuations. It is emitted by main regardless of the reply's closing text, and a recorded ending
+ * wins in the reducer, so it never stacks on the mid-work card above.
+ *
  * `empty_stop` is the one ending that breaks the pattern above without contradicting it. It is an
  * ordinary stop, so it wards nothing about a failure; but the answer it should have carried never
  * arrived, and nothing else in the turn says so — not the last tool result, which looks like every
@@ -119,6 +125,9 @@ function comboLines(notice: TurnEndNoticeData): string[] {
 /** A planless stop after real tool work, which the plan count cannot describe. */
 const MID_WORK = 'Ended mid-work: the model stopped after several steps without a plan'
 
+/** D4: the plain stop that spent the markerless tier without ever sending the closing marker. */
+const MARKERLESS = 'Stopped without a closing signal after its automatic continuations'
+
 /** A consent pause the process did not survive, which is not a reply that stopped arriving. */
 const LOST_PENDING = 'Ended while waiting for your approval — the app closed before you answered.'
 
@@ -148,6 +157,7 @@ export function TurnEndNotice({
     // what a non-zero exit means, and the exit code plus the tail is what the user can act on.
     notice.failure === undefined ? WORDING[notice.cause] : engineFailureContinueCopy(notice.failure),
     notice.midWork === true ? MID_WORK : null,
+    notice.markerless === true ? MARKERLESS : null,
     notice.unfinishedSteps === undefined ? null : unfinishedCopy(notice.unfinishedSteps),
     notice.lostPending === true ? LOST_PENDING : null,
     ...comboLines(notice),

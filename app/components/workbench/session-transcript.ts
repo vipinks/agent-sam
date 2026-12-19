@@ -144,6 +144,9 @@ function freezeTurn(turn: AgentTurn): TranscriptTurn {
             ...(turn.endNotice.failure === undefined ? {} : { failure: { ...turn.endNotice.failure } }),
             ...(turn.endNotice.lostPending ? { lostPending: true } : {}),
             ...(turn.endNotice.midWork ? { midWork: true } : {}),
+            // The markerless handback flag is stored like `midWork`: a reopened conversation still
+            // says the turn stopped without a closing signal after its automatic continuations.
+            ...(turn.endNotice.markerless ? { markerless: true } : {}),
             ...(turn.endNotice.unfinishedSteps ? { unfinishedSteps: turn.endNotice.unfinishedSteps } : {}),
             // The combo report, copied rather than referenced for the same reason the plan is: what
             // was written must not change because the live turn's array did. Absent for every turn
@@ -247,10 +250,11 @@ function thawTurn(turn: TranscriptTurn): AgentTurn {
     ...(turn.continuations !== undefined && turn.continuations.length > 0
       ? { continuations: turn.continuations.map((mark) => ({ ...mark })) }
       : {}),
-    // Carried back as the live card's input: the cause says how the answer stopped, and the two work
+    // Carried back as the live card's input: the cause says how the answer stopped, and the work
     // flags say whether there is anything left to continue. Actionability is derived here from the
     // same rule the live path used rather than stored, so a reopened card offers the same click while
-    // the record keeps only facts about the turn.
+    // the record keeps only facts about the turn — the markerless handback is resumable like the
+    // mid-work and unfinished-plan flags beside it.
     ...(turn.endNotice !== undefined
       ? {
           endNotice: {
@@ -259,10 +263,12 @@ function thawTurn(turn: TranscriptTurn): AgentTurn {
               turn.endNotice.failure !== undefined ||
               turn.endNotice.cause !== 'model_stop' ||
               turn.endNotice.midWork === true ||
+              turn.endNotice.markerless === true ||
               (turn.endNotice.unfinishedSteps ?? 0) > 0,
             ...(turn.endNotice.failure === undefined ? {} : { failure: { ...turn.endNotice.failure } }),
             ...(turn.endNotice.lostPending ? { lostPending: true } : {}),
             ...(turn.endNotice.midWork ? { midWork: true } : {}),
+            ...(turn.endNotice.markerless ? { markerless: true } : {}),
             ...(turn.endNotice.unfinishedSteps ? { unfinishedSteps: turn.endNotice.unfinishedSteps } : {}),
             // Carried back so a reopened conversation still says which members served it and which
             // were passed over. Absent for every turn without a combo report, exactly as it was
