@@ -1521,6 +1521,81 @@ async function windowsIsToldItsShell() {
   }
 }
 
+// ---------------------------------------------------------------- the plan discipline
+
+/**
+ * The two clauses the plan discipline carries besides the call-timing line, matched whole.
+ *
+ * Written as complete sentences rather than fragments, like the other standing-prompt pins: a pin on
+ * a fragment passes while the clause around it is reworded, and the wording is the contract. Both
+ * are pinned on every platform's composed prompt and on the request body, because the discipline is
+ * one line of the standing instruction and no transcript holds it — the wire is the only place the
+ * model's copy exists.
+ */
+const PLAN_NEXT_ACTION_CLAUSE =
+  'Never end your turn on an announced next action: the narration and the tool call that performs it belong in the same message; if you name a step you are about to take, take it in this message.'
+const PLAN_DONE_VERIFIED_CLAUSE =
+  'Never mark a plan step done while its work remains; a step is done only when its effect is verified in the tree or in the running app.'
+
+async function thePlanDisciplinePinsItsClauses() {
+  // Appended to the plan discipline itself, after the call-timing line it already carried.
+  assert.ok(
+    PLAN_DISCIPLINE_NOTE.startsWith(
+      "Call set_plan immediately when a step transitions to done or interrupted, before beginning the next step's work."
+    ),
+    'the call-timing line still leads the plan discipline'
+  )
+  assert.equal(
+    PLAN_DISCIPLINE_NOTE.split(PLAN_NEXT_ACTION_CLAUSE).length - 1,
+    1,
+    'the announced-next-action clause is part of the plan discipline, whole and once'
+  )
+  assert.equal(
+    PLAN_DISCIPLINE_NOTE.split(PLAN_DONE_VERIFIED_CLAUSE).length - 1,
+    1,
+    'the done-means-verified clause is part of the plan discipline, whole and once'
+  )
+
+  for (const [platform, prompt] of [
+    ['win32', agentSystemPrompt('win32')],
+    ['linux', agentSystemPrompt('linux')],
+    ['darwin', agentSystemPrompt('darwin')],
+    ['this host', HOST_AGENT_PROMPT],
+  ] as const) {
+    assert.equal(
+      prompt.split(PLAN_NEXT_ACTION_CLAUSE).length - 1,
+      1,
+      `the announced-next-action clause appears whole, once, in the composed prompt on ${platform}`
+    )
+    assert.equal(
+      prompt.split(PLAN_DONE_VERIFIED_CLAUSE).length - 1,
+      1,
+      `the done-means-verified clause appears whole, once, in the composed prompt on ${platform}`
+    )
+  }
+
+  // And both reach the provider on a real send: the standing message is the only place they live.
+  const log: unknown[] = []
+  await collect(
+    runAgentLoop({
+      providerId: 'deepseek',
+      apiKey: 'test-key',
+      model: 'test-model',
+      workspaceRoot: null,
+      messages: [{ role: 'user', content: 'hello' }],
+      autoApprove: false,
+      signal: new AbortController().signal,
+      platform: 'linux',
+      fetchImpl: oneRoundFetch(log) as never,
+    })
+  )
+  const sent = systemMessages(log)
+  assert.equal(sent.length, 1, 'the standing instruction is the only system message here')
+  assert.equal(sent[0].split(PLAN_NEXT_ACTION_CLAUSE).length - 1, 1, 'the first clause reaches the provider whole')
+  assert.equal(sent[0].split(PLAN_DONE_VERIFIED_CLAUSE).length - 1, 1, 'and the second clause does too')
+  results.push('the plan discipline carries its two new clauses, pinned whole on every platform and on the wire')
+}
+
 // ---------------------------------------------------------------- the role a conversation runs as
 
 /**
@@ -1918,6 +1993,7 @@ async function main() {
   await step('no instructions, no system message', noInstructionsMeansNoSystemMessage)
   await step('resume does not re-inject', aResumeDoesNotInjectTheInstructionsTwice)
   await step('win32 is told its shell', windowsIsToldItsShell)
+  await step('the plan discipline pins its clauses', thePlanDisciplinePinsItsClauses)
   await step('the role section joins after the base prompt', theRoleSectionJoinsAfterTheBasePrompt)
   await step('no role, unchanged assembly', aConversationWithNoRoleIsUnchanged)
   await step('memory section lands at the end', theMemorySectionIsAppendedAtTheEndOfStandingContext)

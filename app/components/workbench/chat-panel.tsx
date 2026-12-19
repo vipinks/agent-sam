@@ -216,10 +216,50 @@ function attachmentSaveErrorMessage(error: unknown): string {
   }
 }
 
+/**
+ * The field path of the first schema issue an `INVALID_INPUT` envelope carried, or `null` when it
+ * carried none.
+ *
+ * Read as data: the envelope delivers Standard Schema issues, whose `path` is an array of keys —
+ * plain property keys from zod, or `{ key }` path segments from another vendor. Both are flattened
+ * to the dotted path a field is named by, and a path that names no field answers `null` so the card
+ * says only what it knows rather than inventing a location. Only the first issue is read: it is the
+ * one that explains why the payload was refused at all, and a list of every issue is not a sentence.
+ */
+function firstIssuePath(issues: unknown): string | null {
+  if (!Array.isArray(issues) || issues.length === 0) return null
+  const first: unknown = issues[0]
+  if (!first || typeof first !== 'object') return null
+  const path = (first as { path?: unknown }).path
+  if (!Array.isArray(path)) return null
+
+  const segments = path
+    .map((segment: unknown) => {
+      if (typeof segment === 'string' || typeof segment === 'number') return String(segment)
+      if (segment && typeof segment === 'object' && 'key' in segment) {
+        const key = (segment as { key: unknown }).key
+        if (typeof key === 'string' || typeof key === 'number') return String(key)
+      }
+      return ''
+    })
+    .filter((segment) => segment !== '')
+
+  return segments.length > 0 ? segments.join('.') : null
+}
+
 /** Stream failures, in the user's terms, branched on the error code rather than the message text. */
 function streamErrorMessage(error: unknown, providerName: string): string {
   if (error instanceof ConveyorError) {
     switch (error.code) {
+      // The app's own input validation refused the payload before any provider work. The envelope
+      // carries the code and, when the schema reported one, the first issue's field path — so the
+      // card says which field was refused rather than repeating the envelope's generic sentence.
+      case 'INVALID_INPUT': {
+        const field = firstIssuePath(error.issues)
+        return field
+          ? `The app refused this send before it reached the model (INVALID_INPUT at ${field}).`
+          : 'The app refused this send before it reached the model (INVALID_INPUT).'
+      }
       case 'NO_API_KEY':
         return `No API key saved for ${providerName}. Add one in Settings.`
       case 'AUTH_FAILED':

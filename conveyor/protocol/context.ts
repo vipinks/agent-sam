@@ -37,7 +37,7 @@ export const AGENT_SYSTEM_PROMPT =
   'Keep any narration between tool calls to two sentences or fewer, and emit the tool call early.'
 
 /**
- * The one line that keeps the checklist honest while the work is happening.
+ * The one sentence that keeps the checklist honest while the work is happening.
  *
  * A plan is only worth reading if it says what is true now, and the model is the only thing that knows
  * a step is finished at the moment it finishes: it moves on to the next step's work in the same breath
@@ -48,8 +48,36 @@ export const AGENT_SYSTEM_PROMPT =
  * One line, and it says both halves: *when* to call it and *why then* — before starting the next step's
  * work. Ordering is the part that is easy to get wrong and easy to state.
  */
-export const PLAN_DISCIPLINE_NOTE =
+const PLAN_TIMING_CLAUSE =
   "Call set_plan immediately when a step transitions to done or interrupted, before beginning the next step's work."
+
+/**
+ * The narration clause: a named next action is a next action, so it may not end a turn.
+ *
+ * Live use found the model ending an answer on "I'll now run the tests" with no call behind it,
+ * which leaves the user to send again for work the model had already decided to do — a turn that
+ * reads as a stop while the plan still holds the step as pending. The clause closes the gap between
+ * saying and doing in the same message, and its second sentence is what makes it actionable rather
+ * than a mood.
+ */
+export const PLAN_NEXT_ACTION_CLAUSE =
+  'Never end your turn on an announced next action: the narration and the tool call that performs it belong in the same message; if you name a step you are about to take, take it in this message.'
+
+/**
+ * The verification clause: a step is done when its effect stands, not when the model says so.
+ *
+ * A plan that marks a step done before its work exists is a checklist that lies to the user in the
+ * other direction — it hides work still to do. The clause names the two places the effect can be
+ * verified, the tree or the running app, so the claim is about evidence rather than confidence.
+ */
+export const PLAN_DONE_VERIFIED_CLAUSE =
+  'Never mark a plan step done while its work remains; a step is done only when its effect is verified in the tree or in the running app.'
+
+/**
+ * The whole plan discipline: the call-timing line with the narration and verification clauses
+ * appended, composed so the standing instruction carries all three in one message.
+ */
+export const PLAN_DISCIPLINE_NOTE = `${PLAN_TIMING_CLAUSE} ${PLAN_NEXT_ACTION_CLAUSE} ${PLAN_DONE_VERIFIED_CLAUSE}`
 
 /**
  * The one extra line a Windows machine needs: what its terminal actually is.
