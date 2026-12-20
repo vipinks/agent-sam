@@ -402,6 +402,11 @@ describe('taking a chip off', () => {
 
     fireEvent.drop(await composer(), { dataTransfer: { files: [imageFile('keep.png'), imageFile('drop.png')] } })
     await waitFor(() => expect(draftChips().length).toBe(2))
+    // Each thumbnail's URL is made by a passive effect that flushes after the commit that draws the
+    // chip, so under load the DOM wait above can resolve before the effect has run and the count below
+    // reads zero. Wait on the calls themselves — the precondition the assertion needs — rather than on
+    // the img the chip draws once its state is set.
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(2))
     // Two thumbnails, so two URLs are out there and each has to come back.
     expect(createObjectURL).toHaveBeenCalledTimes(2)
 
