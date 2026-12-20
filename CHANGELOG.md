@@ -6,6 +6,22 @@ coding assistant.
 
 <br>
 
+## v1.16.1 — 2026-12-20
+
+- fix(chat): a Buddy's pinned pair governs the send that creates the conversation
+- fix(agent): refuse a plan merge past the cap, and stop capping stored handover
+- fix(chat): surface a refused send's code and path, and pin the plan discipline clauses
+- fix(agent): stop capping the resume handover plan, so a paused over-cap session answers its card
+- chore(gates): ignore the harness memory dir at the prettier and eslint seams the gates read
+- feat(agent): non-growth updates and a bounded replace escape hatch for over-cap stored plans
+- feat(agent): closing marker and two-tier rescue for plain stops
+- feat(agent): prompt clause and renderer closing-marker trim with the markerless card
+- test(agent): scope the R4 sentinel assertion to conversation messages
+- test(agent): make the web-fetch suite truthful with a failing guard, live reporting and three fixture fixes
+- test(composer-images): wait on the thumbnail effect's URL calls before asserting them
+
+<br>
+
 ## v1.16.0 — 2026-11-10
 
 **Consent-pause integrity**
