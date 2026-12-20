@@ -68,6 +68,52 @@ async function failureOf(run: () => Promise<unknown>): Promise<ConveyorError> {
   throw new Error('expected the fetch to fail, but it resolved')
 }
 
+/**
+ * How long the guarded case-8 call may take to settle before the guard itself fails the case.
+ *
+ * Case 8 drives the product's request-owned deadline with `timeoutMs: 25`, so a healthy call settles
+ * about 25 ms after it starts. The guard is eighty times that — comfortably above Windows' ~15.6 ms
+ * timer granularity and any event-loop jitter — and still far below the 15 s production default
+ * (`WEB_FETCH_TIMEOUT_MS`), so a product deadline that stopped firing fails the case in two seconds
+ * instead of stalling the suite.
+ */
+const GUARD_MS = 2_000
+
+/** The named error a guarded await rejects with when the work did not settle inside its guard. */
+class GuardExpired extends Error {
+  constructor(label: string, ms: number) {
+    super(`${label} did not settle within its ${ms} ms guard: the awaited call never completed`)
+    this.name = 'GuardExpired'
+  }
+}
+
+/**
+ * Await `work` under a ref'd deadline that rejects on expiry (Phase 51, D1).
+ *
+ * The product's own `AbortSignal.timeout` timer is unref'd, so when a request-owned deadline is the
+ * only thing pending the event loop empties and the process exits without the call ever settling.
+ * This is a failing guard, not a keepalive: it holds the loop only so the failure has somewhere to
+ * land, and on expiry it rejects with `GuardExpired` — a loud, named failure of the case — rather
+ * than letting the call be quietly abandoned or waited on forever. The timer is cleared the moment
+ * `work` settles, so a healthy run waits for the product's own 25 ms deadline and not a millisecond
+ * longer.
+ */
+function withinGuard<T>(work: Promise<T>, label: string, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new GuardExpired(label, ms)), ms)
+    work.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
 function toolCallFrames(callId: string, name: string, args: Record<string, unknown>): string[] {
   return [
     JSON.stringify({
@@ -164,9 +210,12 @@ function theExtractorKeepsTextAndDropsChrome() {
   assert.ok(text.includes('  keep   this\n  and   that'), `pre must keep its whitespace verbatim: ${text}`)
   assert.ok(text.includes('a  b'), 'inline code keeps its whitespace too')
 
-  // Entities are decoded, named and numeric, and the extractor is idempotent on its own output.
+  // Entities are decoded, named and numeric. The extractor is not idempotent on its own output — the
+  // first pass keeps pre/code whitespace verbatim, and a second pass over that text has no tags left
+  // to fence it, so it collapses — but it converges: the third pass equals the second.
   assert.ok(text.includes('1 < 2 A B end'), text)
-  assert.equal(extractReadableText(text), text, 'extraction is idempotent on its own text output')
+  const secondPass = extractReadableText(text)
+  assert.equal(extractReadableText(secondPass), secondPass, 'extraction converges: the third pass equals the second')
   assert.equal(extractReadableText(extractReadableText('plain   text')), 'plain text', 'and on plain text')
 
   results.push('the extractor drops chrome, keeps headings/links/pre, decodes entities, collapses whitespace')
@@ -194,15 +243,21 @@ async function theRawReadIsBoundedWhileStreaming() {
   const CHUNK = 64 * 1024
   let pulls = 0
   let cancelled = false
-  const endless = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      pulls += 1
-      controller.enqueue(new Uint8Array(CHUNK))
+  const endless = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls += 1
+        controller.enqueue(new Uint8Array(CHUNK))
+      },
+      cancel() {
+        cancelled = true
+      },
     },
-    cancel() {
-      cancelled = true
-    },
-  })
+    // Pull only on a real read (Phase 51, D4): the default strategy prefetches a chunk at
+    // construction, counting a pull nobody read. With a zero high-water mark the loop's 32 accepted
+    // chunks plus the one that crosses the cap are the only pulls there are.
+    { highWaterMark: 0 }
+  )
 
   const err = await failureOf(() =>
     fetchWebPage(PAGE_URL, {
@@ -219,13 +274,19 @@ async function theRawReadIsBoundedWhileStreaming() {
 
 async function theContentLengthIsCheckedBeforeReading() {
   let read = false
-  const body = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      read = true
-      controller.enqueue(new TextEncoder().encode('x'))
-      controller.close()
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        read = true
+        controller.enqueue(new TextEncoder().encode('x'))
+        controller.close()
+      },
     },
-  })
+    // Pull only on a real read (Phase 51, D5): with the default strategy the queue fills at
+    // construction and flips `read` before the product has touched the body, which measures the
+    // stream's own prefetch rather than the consumer's reads.
+    { highWaterMark: 0 }
+  )
 
   const err = await failureOf(() =>
     fetchWebPage(PAGE_URL, {
@@ -339,7 +400,11 @@ async function theDeadlineAndHttpFailuresAreCoded() {
       init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
     })
 
-  const timeout = await failureOf(() => fetchWebPage(PAGE_URL, { signal: signal(), fetchImpl: never, timeoutMs: 25 }))
+  const timeout = await withinGuard(
+    failureOf(() => fetchWebPage(PAGE_URL, { signal: signal(), fetchImpl: never, timeoutMs: 25 })),
+    'the request-owned 25 ms deadline',
+    GUARD_MS
+  )
   assert.equal(timeout.code, 'WEB_FETCH_TIMEOUT', 'a request-owned deadline that fires is its own code')
 
   const refused = await failureOf(() =>
@@ -555,9 +620,12 @@ async function main() {
     ['loop dispatch and consent', theLoopGatesTheCallAndRunsItOnApproval],
     ['the transcript record', theRecordIsAnOrdinaryToolStep],
   ]
+  progress.declared = suites.length
 
   let failed = 0
   for (const [name, run] of suites) {
+    progress.current = name
+    progress.started += 1
     try {
       await run()
       results.push(`  ok    ${name}`)
@@ -565,14 +633,62 @@ async function main() {
       failed += 1
       results.push(`  FAIL  ${name}\n        ${err instanceof Error ? err.message : String(err)}`)
     }
+    progress.completed += 1
+    progress.current = null
+    flushResults()
   }
+  progress.finished = true
 
-  console.log(results.join('\n'))
   if (failed) {
     console.error(`\n${failed} of ${suites.length} web-fetch suite(s) failed`)
     process.exit(1)
   }
-  console.log(`\nall ${suites.length} web-fetch checks passed`)
+  console.log(
+    `\nall ${suites.length} web-fetch checks passed (${progress.declared} declared, ` +
+      `${progress.started} started, ${progress.completed} completed)`
+  )
 }
+
+/**
+ * The case loop's live progress, so the beforeExit trap can say what ran and what never finished.
+ *
+ * `completed` counts cases whose outcome has been printed; `current` names the case in flight;
+ * `flushed` is how many of `results` have already reached stdout.
+ */
+const progress = {
+  declared: 0,
+  started: 0,
+  completed: 0,
+  current: null as string | null,
+  flushed: 0,
+  finished: false,
+}
+
+/** Print any result lines not yet on stdout, in order, as soon as the case that wrote them ends. */
+function flushResults(): void {
+  for (; progress.flushed < results.length; progress.flushed += 1) console.log(results[progress.flushed])
+}
+
+/**
+ * The completion trap (Phase 51, D2).
+ *
+ * `beforeExit` fires when the event loop empties with no work left to schedule — which includes the
+ * case where the case loop is still awaiting a call that will never settle, because the product's
+ * deadline timer is unref'd and nothing else holds the loop. A finished run sets `finished` before
+ * its summary, so this stays silent and the process exits 0; an unfinished one prints what ran,
+ * names the case that never completed, and exits non-zero instead of letting the runner record a
+ * silent ok.
+ */
+process.on('beforeExit', () => {
+  if (progress.finished) return
+  progress.finished = true
+  console.log(
+    `\nweb-fetch suite exited before its case loop finished: ${progress.declared} declared, ` +
+      `${progress.started} started, ${progress.completed} completed`
+  )
+  console.log(`  never completed: ${progress.current ?? 'the case loop never started'}`)
+  console.log(`  what ran:\n${results.length > 0 ? results.join('\n') : '    (nothing)'}`)
+  process.exitCode = 1
+})
 
 void main()
